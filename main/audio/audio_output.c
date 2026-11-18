@@ -10,6 +10,7 @@
 #include "freertos/ringbuf.h"
 #include "driver/i2s_std.h"
 #include "driver/i2s_common.h"
+#include "esp_a2dp_api.h"
 
 #define TAG "AUDIO_OUT"
 
@@ -33,6 +34,7 @@ volatile bool task_running;
 _Atomic uint32_t processed_count;
 _Atomic uint32_t drop_count;
 uint32_t rate;
+uint32_t a2dp_rate;     /* rate the phone negotiated for A2DP (SBC) */
 bool is_a2dp_mode;
 bool initialized;
 uint8_t volume;
@@ -41,7 +43,9 @@ int16_t sco_stereo_buf[480];
 eq_processor_t *eq;
 };
 
-static bool i2s_configure(audio_output_t *ao, uint32_t rate)
+/* a2dp: stereo music output (TX only); otherwise call audio at 8/16 kHz with
+ * the microphone RX channel. */
+static bool i2s_configure(audio_output_t *ao, uint32_t rate, bool a2dp)
 {
     if (ao->mutex) xSemaphoreTake(ao->mutex, portMAX_DELAY);
 
@@ -59,7 +63,7 @@ static bool i2s_configure(audio_output_t *ao, uint32_t rate)
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.auto_clear_after_cb = true;
-    i2s_chan_handle_t *rx_handle_ptr = (rate <= 16000) ? &ao->rx_handle : NULL;
+    i2s_chan_handle_t *rx_handle_ptr = a2dp ? NULL : &ao->rx_handle;
     esp_err_t ret = i2s_new_channel(&chan_cfg, &ao->tx_handle, rx_handle_ptr);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "I2S new channel failed: %s", esp_err_to_name(ret));
@@ -106,7 +110,7 @@ static bool i2s_configure(audio_output_t *ao, uint32_t rate)
         return false;
     }
 
-    if (ao->rx_handle != NULL && rate <= 16000) {
+    if (ao->rx_handle != NULL && !a2dp) {
         ret = i2s_channel_init_std_mode(ao->rx_handle, &std_cfg);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "I2S RX init failed: %s", esp_err_to_name(ret));
@@ -132,7 +136,7 @@ static bool i2s_configure(audio_output_t *ao, uint32_t rate)
         }
     }
 
-    ao->is_a2dp_mode = (rate > 16000);
+    ao->is_a2dp_mode = a2dp;
     ao->rate = rate;
     ao->initialized = true;
     ESP_LOGI(TAG, "I2S configured: %luHz %s", rate, (ao->rx_handle != NULL) ? "stereo (TX+RX)" : "stereo (TX only)");
@@ -147,6 +151,7 @@ audio_output_t *audio_output_create(void)
     if (!ao) return NULL;
     ao->mutex = xSemaphoreCreateMutex();
     ao->volume = 70;
+    ao->a2dp_rate = 44100;
     ao->is_a2dp_mode = true;
     ao->scratch_bytes = AUDIO_SCRATCH_BYTES;
     ao->a2dp_scratch = calloc(1, AUDIO_SCRATCH_BYTES);
@@ -207,6 +212,7 @@ static void audio_out_task(void *arg)
          * in i2s_configure (portMAX_DELAY) during mode switches. */
         eq_processor_t *eq = NULL;
         uint8_t volume = 100;
+        uint32_t rate = 0;
         if (ao->mutex) xSemaphoreTake(ao->mutex, portMAX_DELAY);
         /* Re-check mode under the lock: I2S may have switched to SCO rates
          * after the frame was enqueued (CODE_REVIEW 1.7). */
@@ -215,6 +221,7 @@ static void audio_out_task(void *arg)
         if (ready) {
             eq = ao->eq;
             volume = ao->volume;
+            rate = ao->rate;
         }
         if (ao->mutex) xSemaphoreGive(ao->mutex);
         if (!ready) continue;
@@ -226,6 +233,7 @@ static void audio_out_task(void *arg)
          * or disabled, and needs to see every block to glide parameter
          * changes in/out smoothly instead of switching abruptly. */
         if (eq) {
+            eq_processor_set_sample_rate(eq, rate);
             eq_processor_process(eq, samples, sample_count / 2);
         }
 
@@ -287,7 +295,8 @@ static bool audio_pipeline_start(audio_output_t *ao)
 esp_err_t audio_output_init(audio_output_t *ao, uint32_t rate)
 {
     if (!ao) return ESP_ERR_INVALID_ARG;
-    if (!i2s_configure(ao, rate)) return ESP_FAIL;
+    if (rate > 16000) ao->a2dp_rate = rate;
+    if (!i2s_configure(ao, rate, rate > 16000)) return ESP_FAIL;
     if (!audio_pipeline_start(ao)) return ESP_FAIL;
     return ESP_OK;
 }
@@ -300,9 +309,43 @@ void audio_output_set_eq(audio_output_t *ao, eq_processor_t *eq)
 void audio_output_switch_a2dp(audio_output_t *ao)
 {
     if (!ao) return;
-    if (!ao->is_a2dp_mode || !ao->initialized || ao->rate != 44100) {
-        i2s_configure(ao, 44100);
+    uint32_t rate = ao->a2dp_rate;
+    if (!ao->is_a2dp_mode || !ao->initialized || ao->rate != rate) {
+        i2s_configure(ao, rate, true);
     }
+}
+
+/* SBC sampling-frequency bits -> Hz (0 = not SBC / unknown). */
+static uint32_t sbc_rate_hz(uint8_t sampFreq)
+{
+    if (sampFreq & ESP_A2D_SBC_CIE_SF_48K) return 48000;
+    if (sampFreq & ESP_A2D_SBC_CIE_SF_44K) return 44100;
+    if (sampFreq & ESP_A2D_SBC_CIE_SF_32K) return 32000;
+    if (sampFreq & ESP_A2D_SBC_CIE_SF_16K) return 16000;
+    return 0;
+}
+
+void audio_output_set_a2dp_codec(audio_output_t *ao, uint8_t codecType, uint8_t sbcSampFreq)
+{
+    if (!ao) return;
+    uint32_t rate = (codecType == ESP_A2D_MCT_SBC) ? sbc_rate_hz(sbcSampFreq) : 0;
+    if (rate == 0) {
+        ESP_LOGW(TAG, "A2DP codec type %u / freq bits 0x%X not understood, keeping %lu Hz",
+                 codecType, sbcSampFreq, (unsigned long)ao->a2dp_rate);
+        return;
+    }
+    ESP_LOGI(TAG, "A2DP codec: SBC %lu Hz", (unsigned long)rate);
+    ao->a2dp_rate = rate;
+    /* Already streaming music at another rate: follow at once. During a call
+     * the next switch back to A2DP picks the new rate up. */
+    if (ao->is_a2dp_mode && ao->initialized && ao->rate != rate) {
+        i2s_configure(ao, rate, true);
+    }
+}
+
+uint32_t audio_output_get_rate(const audio_output_t *ao)
+{
+    return ao ? ao->rate : 0;
 }
 
 void audio_output_switch_sco(audio_output_t *ao, bool msbc)
@@ -310,7 +353,7 @@ void audio_output_switch_sco(audio_output_t *ao, bool msbc)
     if (!ao) return;
     uint32_t rate = msbc ? 16000 : 8000;
     if (!ao->is_a2dp_mode && ao->initialized && ao->rate == rate) return;
-    i2s_configure(ao, rate);
+    i2s_configure(ao, rate, false);
 }
 
 void audio_output_set_volume(audio_output_t *ao, uint8_t vol)

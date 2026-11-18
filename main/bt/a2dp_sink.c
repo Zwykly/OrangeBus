@@ -47,6 +47,12 @@ static void a2dp_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
             ESP_LOGI(TAG, "A2DP Disconnected");
         }
         break;
+    case ESP_A2D_AUDIO_CFG_EVT:
+        /* The phone picked the codec settings: the I2S must run at the same
+         * rate or audio plays slow and the excess is dropped. */
+        audio_output_set_a2dp_codec(sink->audio, param->audio_cfg.mcc.type,
+                                    param->audio_cfg.mcc.cie.sbc_info.samp_freq);
+        break;
     case ESP_A2D_AUDIO_STATE_EVT:
         if (param->audio_stat.state == ESP_A2D_AUDIO_STATE_STARTED) {
             a2dp_sink_set_state(sink, ORANGEBUS_A2DP_PLAYING);

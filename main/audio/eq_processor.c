@@ -102,7 +102,12 @@ static void calc_biquad_peaking(eq_coeff_t *c, float freq, float q, float gain_d
 
 static void update_band_coeff(eq_band_t *band, uint32_t sr)
 {
-    calc_biquad_peaking(&band->coeff, expf(band->log_freq), band->q, band->gain_db, sr);
+    /* Bands were validated at the rate in force then; keep them below
+     * Nyquist if the stream later drops to a lower rate. */
+    float freq = expf(band->log_freq);
+    float maxFreq = EQ_FREQ_MAX_RATIO * (float)sr;
+    if (freq > maxFreq) freq = maxFreq;
+    calc_biquad_peaking(&band->coeff, freq, band->q, band->gain_db, sr);
 }
 
 static bool gain_is_flat(float g)
@@ -331,6 +336,21 @@ static void run_filters(eq_processor_t *eq, int16_t *samples, uint32_t frames)
         samples[2 * n] = (int16_t)(l * 32767.0f);
         samples[2 * n + 1] = (int16_t)(r * 32767.0f);
     }
+}
+
+void eq_processor_set_sample_rate(eq_processor_t *eq, uint32_t sample_rate)
+{
+    if (!eq || sample_rate == 0 || sample_rate == eq->sample_rate) return;
+    eq->sample_rate = sample_rate;
+    if (eq->active) {
+        for (int i = 0; i < EQ_BANDS; i++) {
+            eq_band_t *b = &eq->bands[i];
+            update_band_coeff(b, sample_rate);
+            reset_state(&b->state_l);
+            reset_state(&b->state_r);
+        }
+    }
+    ESP_LOGI(TAG, "Sample rate: %luHz", (unsigned long)sample_rate);
 }
 
 void eq_processor_process(eq_processor_t *eq, int16_t *samples, uint32_t frames)

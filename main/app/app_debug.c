@@ -131,7 +131,7 @@ static void cmd_sys(ibus_ctx_t *ic, const char *arg)
 
 static void cmd_status(ibus_ctx_t *ic, const char *arg)
 {
-    reply(ic, "STATUS:A2DP=%s,HFP=%s,VOL=%u,MUTE=%d,EQ=%s,CDC=%s,IGN=%s,TEL=%d,CALL=%d,UI=%s,AUDIO_DROPS=%lu",
+    reply(ic, "STATUS:A2DP=%s,HFP=%s,VOL=%u,MUTE=%d,EQ=%s,CDC=%s,IGN=%s,TEL=%d,CALL=%d,UI=%s,AUDIO_DROPS=%lu,RATE=%lu",
           a2dp_sink_state_str(a2dp_sink_get_state(ic->a2dp)),
           hfp_client_state_str(hfp_client_get_state(ic->hfp)),
           audio_output_get_volume(ic->audio),
@@ -142,7 +142,8 @@ static void cmd_status(ibus_ctx_t *ic, const char *arg)
           tel_is_connected(ic->tel),
           tel_is_call_active(ic->tel),
           ui_mode_name(ibus_config_get(ic->config, "ui_mode")),
-          (unsigned long)audio_output_get_drop_count(ic->audio));
+          (unsigned long)audio_output_get_drop_count(ic->audio),
+          (unsigned long)audio_output_get_rate(ic->audio));
 }
 
 static void cmd_meta(ibus_ctx_t *ic, const char *arg)

@@ -38,6 +38,8 @@ bool eq_processor_is_flat(const eq_processor_t *eq);
 
 /* Process interleaved stereo int16 samples in place (audio task only). */
 void eq_processor_process(eq_processor_t *eq, int16_t *samples, uint32_t frames);
+/* Audio task only: recomputes the filters when the stream rate changes. */
+void eq_processor_set_sample_rate(eq_processor_t *eq, uint32_t sample_rate);
 void eq_processor_reset(eq_processor_t *eq);
 
 esp_err_t eq_processor_save_preset(const eq_processor_t *eq, const char *name);

@@ -13,6 +13,11 @@ esp_err_t audio_output_init(audio_output_t *ao, uint32_t rate);
 void audio_output_set_eq(audio_output_t *ao, eq_processor_t *eq);
 
 void audio_output_switch_a2dp(audio_output_t *ao);
+/* ESP_A2D_AUDIO_CFG_EVT: the phone's codec choice. For SBC the I2S (and EQ)
+ * follow the negotiated sampling frequency instead of assuming 44.1 kHz. */
+void audio_output_set_a2dp_codec(audio_output_t *ao, uint8_t codecType, uint8_t sbcSampFreq);
+/* Current I2S sample rate in Hz. */
+uint32_t audio_output_get_rate(const audio_output_t *ao);
 void audio_output_switch_sco(audio_output_t *ao, bool msbc);
 
 void audio_output_set_volume(audio_output_t *ao, uint8_t vol);
