@@ -5,7 +5,8 @@
 #include <string.h>
 #include "esp_log.h"
 
-/* CD changer bus sniffer ("ibus_sniff" config key, 0 = off).
+/* CD changer bus sniffer ("ibus_sniff" config key: 0 = off, 1 = CDC and
+ * audio-routing frames, 2 = every frame on the bus).
  *
  * Logs only the frames that matter when debugging the CDC emulator, decoded,
  * one line each, with the raw frame at the end:
@@ -34,6 +35,11 @@ static bool cdc_relevant(const uint8_t *f, uint8_t len)
     if (src == ORANGEBUS_IBUS_DEV_RAD && cmd == ORANGEBUS_IBUS_CMD_MOD_STATUS_RESP) return true;
     if (src == ORANGEBUS_IBUS_DEV_IKE && cmd == ORANGEBUS_IBUS_CMD_IKE_IGN_RESP) return true;
     if (dst == ORANGEBUS_IBUS_DEV_IKE && cmd == ORANGEBUS_IBUS_CMD_IKE_IGN_REQ) return true;
+    /* Audio routing: what can mute the radio or change what it plays. */
+    if (src == ORANGEBUS_IBUS_DEV_TEL && (cmd == ORANGEBUS_IBUS_TEL_CMD_STATUS
+                                          || cmd == ORANGEBUS_IBUS_TEL_CMD_LED_STATUS)) return true;
+    if (cmd == ORANGEBUS_IBUS_CMD_VOL_CTRL) return true;
+    if (cmd == ORANGEBUS_IBUS_DSP_CMD_CONFIG_SET) return true;
     if (src == ORANGEBUS_IBUS_DEV_RAD && cmd == ORANGEBUS_IBUS_CMD_GT_WRITE_TITLE
         && (dst == ORANGEBUS_IBUS_DEV_IKE || dst == ORANGEBUS_IBUS_DEV_MID
             || dst == ORANGEBUS_IBUS_DEV_GT)) return true;
@@ -134,6 +140,19 @@ static void describe_radio_text(char *out, size_t size, const uint8_t *d, uint8_
     snprintf(out, size, "RADIO_TEXT layout=%02X \"%s\"", n >= 1 ? d[0] : 0, text);
 }
 
+/* TEL status bits (BlueBus ibus.h): 0x01 handsfree, 0x04 establishing call,
+ * 0x10 phone on, 0x20 call active. Handsfree/active make the radio mute its
+ * own source and take over the volume knob for the phone. */
+static void describe_tel_status(char *out, size_t size, const uint8_t *d, uint8_t n)
+{
+    if (n < 1) { snprintf(out, size, "TEL_STATUS (empty)"); return; }
+    uint8_t s = d[0];
+    snprintf(out, size, "TEL_STATUS %02X%s%s%s%s%s", s,
+             (s & 0x10) ? " POWER" : "", (s & 0x01) ? " HANDSFREE" : "",
+             (s & 0x04) ? " DIALING" : "", (s & 0x20) ? " ON_CALL" : "",
+             (s & 0x21) ? " (radio muted for phone)" : "");
+}
+
 static void describe(char *out, size_t size, const uint8_t *f, uint8_t len)
 {
     uint8_t src = f[ORANGEBUS_IBUS_PKT_SRC];
@@ -168,6 +187,26 @@ static void describe(char *out, size_t size, const uint8_t *f, uint8_t len)
     case ORANGEBUS_IBUS_CMD_GT_WRITE_TITLE:
         describe_radio_text(out, size, d, n);
         break;
+    case ORANGEBUS_IBUS_CMD_VOL_CTRL:
+        if (n >= 1) {
+            snprintf(out, size, "VOLUME %s %u", (d[0] & 0x01) ? "UP" : "DOWN", d[0] >> 4);
+        } else {
+            snprintf(out, size, "VOLUME (empty)");
+        }
+        break;
+    case ORANGEBUS_IBUS_TEL_CMD_STATUS:
+        if (src == ORANGEBUS_IBUS_DEV_TEL) {
+            describe_tel_status(out, size, d, n);
+        } else {
+            snprintf(out, size, "CMD_%02X", cmd);
+        }
+        break;
+    case ORANGEBUS_IBUS_TEL_CMD_LED_STATUS:
+        snprintf(out, size, "TEL_LED %02X", n >= 1 ? d[0] : 0);
+        break;
+    case ORANGEBUS_IBUS_DSP_CMD_CONFIG_SET:
+        snprintf(out, size, "DSP_CONFIG %02X", n >= 1 ? d[0] : 0);
+        break;
     default:
         snprintf(out, size, "CMD_%02X", cmd);
         break;
@@ -177,8 +216,9 @@ static void describe(char *out, size_t size, const uint8_t *f, uint8_t len)
 void ibus_sniff(ibus_t *ibus, const char *dir, const uint8_t *frame, uint8_t len, bool force)
 {
     if (!ibus || !frame || len < 5) return;
-    if (!force && !ibus_config_get(ibus->config, "ibus_sniff")) return;
-    if (!cdc_relevant(frame, len) && !force) return;
+    uint8_t level = ibus_config_get(ibus->config, "ibus_sniff");
+    if (!force && level == 0) return;
+    if (!force && level < 2 && !cdc_relevant(frame, len)) return;
 
     char desc[96];
     describe(desc, sizeof(desc), frame, len);

@@ -472,7 +472,7 @@ static const char *const s_help[] = {
     " CDC:PING|STATUS|PLAY|PAUSE|STOP|NEXT|PREV - simulated radio",
     " MFL:RT|RT_HOLD|VOL_UP|VOL_DOWN  RAD:VOL_UP|VOL_DOWN - simulated",
     " INJECT:<SRC LEN DST CMD DATA..> - simulated frame, hex, no CRC",
-    " CONFIG:ibus_sniff:1 or IBUS:SNIFF:ON - log CDC frames (CDC_BUS)",
+    " IBUS:SNIFF:ON (CDC+audio) / IBUS:SNIFF:ALL (every frame) - CDC_BUS log",
     " UI:TEXT:<text>|CLEAR|REFRESH  COMFORT? COMFORT:BLINK",
     " BT:PLAY|PAUSE|NEXT|PREV|VOICE  HFP:ANSWER|REJECT|REDIAL|VOICE",
     " VOL:UP|DOWN|0-100  MUTE  POWER? POWER:OFF",

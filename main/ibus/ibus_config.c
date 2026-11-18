@@ -23,7 +23,7 @@ static const config_entry_t s_defaults[] = {
 {"meta_mode", 0},
 {"pwr_gate", 1},      /* 1 = power gating enabled, 0 = never switch off (bench) */
 {"pwr_idle_s", 60},   /* seconds of bus silence (ignition off) before power-off */
-{"ibus_sniff", 0},    /* 1 = log CDC-related I-BUS frames (CDC_BUS tag), from boot */
+{"ibus_sniff", 0},    /* 1 = log CDC/audio frames, 2 = every frame (CDC_BUS tag), from boot */
 };
 
 #define NUM_DEFAULTS (sizeof(s_defaults) / sizeof(s_defaults[0]))

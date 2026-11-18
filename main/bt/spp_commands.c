@@ -122,12 +122,16 @@ static void handle_ibus_cmd(spp_server_t *spp, const char *cmd)
     } else if (strncmp(cmd, "IBUS:DEBUG:OFF", 14) == 0) {
         ibus_set_debug_mode(spp->ibus, false);
         spp_send_response(spp, "OK:DEBUG_OFF\r\n");
-    } else if (strcmp(cmd, "IBUS:SNIFF:ON") == 0 || strcmp(cmd, "IBUS:SNIFF:OFF") == 0) {
-        /* CDC bus sniffer (CDC_BUS log tag). Persisted so it also covers the
-         * next boot; the lines reach SPP only with LOG:ON. */
-        bool on = (cmd[11] == 'O' && cmd[12] == 'N');
-        ibus_config_set(spp->config, "ibus_sniff", on ? 1 : 0);
-        spp_send_response(spp, on ? "OK:SNIFF_ON\r\n" : "OK:SNIFF_OFF\r\n");
+    } else if (strcmp(cmd, "IBUS:SNIFF:ON") == 0 || strcmp(cmd, "IBUS:SNIFF:OFF") == 0
+               || strcmp(cmd, "IBUS:SNIFF:ALL") == 0) {
+        /* Bus sniffer (CDC_BUS log tag): ON = CDC and audio-routing frames,
+         * ALL = every frame. Persisted so it also covers the next boot; the
+         * lines reach SPP only with LOG:ON. */
+        uint8_t level = (strcmp(cmd, "IBUS:SNIFF:ALL") == 0) ? 2
+                      : (strcmp(cmd, "IBUS:SNIFF:ON") == 0) ? 1 : 0;
+        ibus_config_set(spp->config, "ibus_sniff", level);
+        spp_send_response(spp, level == 2 ? "OK:SNIFF_ALL\r\n"
+                             : level == 1 ? "OK:SNIFF_ON\r\n" : "OK:SNIFF_OFF\r\n");
     } else if (strncmp(cmd, "IBUS:TEL:CONNECT", 16) == 0) {
         tel_set_connected(spp->tel, true);
         spp_send_response(spp, "OK:TEL_CONN\r\n");
@@ -233,7 +237,8 @@ static void handle_ibus_cmd(spp_server_t *spp, const char *cmd)
         snprintf(resp, sizeof(resp),
             "IBUS:DEBUG=%s,SNIFF=%s,UI=%s,AUTOPLAY=%d,META=%d,BLINK=%d,LOCKS=%d,MIRRORS=%d\r\n",
             ibus_is_debug_mode(spp->ibus) ? "ON" : "OFF",
-            ibus_config_get(spp->config, "ibus_sniff") ? "ON" : "OFF",
+            ibus_config_get(spp->config, "ibus_sniff") >= 2 ? "ALL"
+                : ibus_config_get(spp->config, "ibus_sniff") ? "ON" : "OFF",
             ui_mode_str(ibus_config_get(spp->config, "ui_mode")),
             ibus_config_get(spp->config, "autoplay"),
             ibus_config_get(spp->config, "meta_mode"),
