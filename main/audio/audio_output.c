@@ -20,7 +20,12 @@
 #define AUDIO_SCRATCH_BYTES 4096
 #define AUDIO_TASK_STACK 4096
 #define AUDIO_TASK_PRIO 10
+/* i2s_channel_write/read take MILLISECONDS in IDF v5+, not ticks. Passing
+ * pdMS_TO_TICKS() here (HZ=100) shrank 50 ms to 5 ms - shorter than one
+ * 240-frame DMA buffer at 44.1 kHz (5.4 ms) - so every write that found the
+ * DMA full timed out and dropped the rest of the block (~7% of the audio). */
 #define AUDIO_I2S_WRITE_TIMEOUT_MS 50
+#define AUDIO_SCO_IO_TIMEOUT_MS 20
 
 struct audio_output_t {
 i2s_chan_handle_t tx_handle;
@@ -251,7 +256,7 @@ static void audio_out_task(void *arg)
         if (ao->mutex) xSemaphoreTake(ao->mutex, portMAX_DELAY);
         if (ao->initialized && ao->tx_handle != NULL) {
             ret = i2s_channel_write(ao->tx_handle, samples, frame_len,
-                                    &written, pdMS_TO_TICKS(AUDIO_I2S_WRITE_TIMEOUT_MS));
+                                    &written, AUDIO_I2S_WRITE_TIMEOUT_MS);
         } else {
             ret = ESP_ERR_INVALID_STATE;
         }
@@ -453,7 +458,7 @@ void audio_output_hfp_recv_cb(audio_output_t *ao, const uint8_t *data, uint32_t 
     /* BT stack context with the mutex held: bounded, like the A2DP path. A
      * 240-sample block lasts 15 ms at 16 kHz, so 20 ms only drops on a stall. */
     size_t written = 0;
-    i2s_channel_write(ao->tx_handle, ao->sco_stereo_buf, stereo_len, &written, pdMS_TO_TICKS(20));
+    i2s_channel_write(ao->tx_handle, ao->sco_stereo_buf, stereo_len, &written, AUDIO_SCO_IO_TIMEOUT_MS);
 
     if (ao->mutex) xSemaphoreGive(ao->mutex);
 }
@@ -480,7 +485,7 @@ uint32_t audio_output_hfp_send_cb(audio_output_t *ao, uint8_t *data, uint32_t le
 
     int16_t stereo_buf[240 * 2];
     size_t bytes_read = 0;
-    esp_err_t ret = i2s_channel_read(ao->rx_handle, stereo_buf, stereo_bytes, &bytes_read, pdMS_TO_TICKS(20));
+    esp_err_t ret = i2s_channel_read(ao->rx_handle, stereo_buf, stereo_bytes, &bytes_read, AUDIO_SCO_IO_TIMEOUT_MS);
     if (ret != ESP_OK || bytes_read < stereo_bytes) {
         memset(data, 0, len);
         return len;
