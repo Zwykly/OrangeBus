@@ -25,7 +25,8 @@ struct avrcp_controller_t {
     TickType_t last_cmd_tick;
     uint32_t txn_count;
     SemaphoreHandle_t metaMutex;
-    orangebus_metadata_t metadata;
+    orangebus_metadata_t metadata;   /* published: what the UI shows */
+    orangebus_metadata_t pending;    /* being collected for the next track */
     uint8_t meta_field_count;
     TimerHandle_t meta_timer;
     bool meta_requesting;
@@ -55,13 +56,20 @@ static void notify_metadata(avrcp_controller_t *ac)
              snap.album[0] ? snap.album : "-");
 }
 
+/* Copies the collected fields to the published metadata. Caller holds the
+ * mutex. Publishing once per track (instead of clearing and refilling field
+ * by field) keeps the display - and the I-BUS - to one update per change. */
+static void publish_pending_locked(avrcp_controller_t *ac)
+{
+    memcpy(&ac->metadata, &ac->pending, sizeof(ac->metadata));
+    ac->meta_requesting = false;
+}
+
 static void request_metadata_impl(avrcp_controller_t *ac)
 {
     if (ac->metaMutex) xSemaphoreTake(ac->metaMutex, portMAX_DELAY);
     ac->meta_field_count = 0;
-    ac->metadata.title[0]  = '\0';
-    ac->metadata.artist[0] = '\0';
-    ac->metadata.album[0]  = '\0';
+    memset(&ac->pending, 0, sizeof(ac->pending));
     ac->meta_requesting = true;
     if (ac->metaMutex) xSemaphoreGive(ac->metaMutex);
     esp_avrc_ct_send_metadata_cmd(next_txn_label(ac), ESP_AVRC_MD_ATTR_TITLE);
@@ -76,7 +84,8 @@ static void meta_timer_cb(TimerHandle_t timer)
     bool pending = false;
     if (ac->metaMutex) xSemaphoreTake(ac->metaMutex, portMAX_DELAY);
     pending = ac->meta_requesting;
-    ac->meta_requesting = false;
+    /* Timed out: the phone did not send every field (e.g. no album). */
+    if (pending) publish_pending_locked(ac);
     if (ac->metaMutex) xSemaphoreGive(ac->metaMutex);
     if (pending) notify_metadata(ac);
 }
@@ -91,18 +100,18 @@ static void on_avrcp_meta(avrcp_controller_t *ac, uint8_t attr_id, const uint8_t
     if (ac->metaMutex) xSemaphoreTake(ac->metaMutex, portMAX_DELAY);
     switch (attr_id) {
     case ESP_AVRC_MD_ATTR_TITLE:
-        strncpy(ac->metadata.title, buf, 80);
-        ac->metadata.title[80] = '\0';
+        strncpy(ac->pending.title, buf, 80);
+        ac->pending.title[80] = '\0';
         ac->meta_field_count |= 0x01;
         break;
     case ESP_AVRC_MD_ATTR_ARTIST:
-        strncpy(ac->metadata.artist, buf, 80);
-        ac->metadata.artist[80] = '\0';
+        strncpy(ac->pending.artist, buf, 80);
+        ac->pending.artist[80] = '\0';
         ac->meta_field_count |= 0x02;
         break;
     case ESP_AVRC_MD_ATTR_ALBUM:
-        strncpy(ac->metadata.album, buf, 80);
-        ac->metadata.album[80] = '\0';
+        strncpy(ac->pending.album, buf, 80);
+        ac->pending.album[80] = '\0';
         ac->meta_field_count |= 0x04;
         break;
     default:
@@ -111,13 +120,11 @@ static void on_avrcp_meta(avrcp_controller_t *ac, uint8_t attr_id, const uint8_t
     }
 
     bool complete = (ac->meta_field_count == 0x07);
+    if (complete) publish_pending_locked(ac);
     if (ac->metaMutex) xSemaphoreGive(ac->metaMutex);
 
     if (complete) {
         notify_metadata(ac);
-        if (ac->metaMutex) xSemaphoreTake(ac->metaMutex, portMAX_DELAY);
-        ac->meta_requesting = false;
-        if (ac->metaMutex) xSemaphoreGive(ac->metaMutex);
         if (ac->meta_timer) xTimerStop(ac->meta_timer, 0);
     } else if (ac->meta_timer) {
         xTimerReset(ac->meta_timer, 0);
@@ -171,8 +178,10 @@ static void avrcp_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *pa
         } else {
             ESP_LOGI(TAG, "AVRCP Disconnected");
             if (ac->metaMutex) xSemaphoreTake(ac->metaMutex, portMAX_DELAY);
-            ac->metadata.title[0] = ac->metadata.artist[0] = ac->metadata.album[0] = '\0';
+            memset(&ac->metadata, 0, sizeof(ac->metadata));
+            memset(&ac->pending, 0, sizeof(ac->pending));
             ac->meta_field_count = 0;
+            ac->meta_requesting = false;
             if (ac->metaMutex) xSemaphoreGive(ac->metaMutex);
         }
         break;
