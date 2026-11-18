@@ -174,8 +174,13 @@ void power_manager_tick(power_manager_t *pm)
             pm->failedOffCount++;
             pm->retryAfterMs = now + ORANGEBUS_PWR_RETRY_MS;
             pm->state = PM_RUNNING;
-            ESP_LOGW(TAG, "Power-off did not happen (bus wake / USB power / Silent mode), retry in %d s",
-                ORANGEBUS_PWR_RETRY_MS / 1000);
+            /* Retried every ~13 s: on USB power this never succeeds, so only
+             * the first failure and every 20th after it are logged. */
+            if (pm->failedOffCount % 20 == 1) {
+                ESP_LOGW(TAG, "Power-off did not happen (bus wake / USB power / Silent mode), "
+                    "retry in %d s (failed %lu times)", ORANGEBUS_PWR_RETRY_MS / 1000,
+                    (unsigned long)pm->failedOffCount);
+            }
         }
         break;
     }

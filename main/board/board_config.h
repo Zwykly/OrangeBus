@@ -33,7 +33,9 @@
 
 #define ORANGEBUS_PWR_MIN_AWAKE_MS   30000   /* never power off sooner after boot */
 #define ORANGEBUS_PWR_OFF_GRACE_MS    3000   /* still alive after this -> power-off failed */
-#define ORANGEBUS_PWR_RETRY_MS      300000   /* back-off after a failed power-off */
+/* Back-off after a failed power-off. BlueBus retries every ~2 s; a short
+ * back-off means a brief bus wake-up costs seconds, not minutes, of battery. */
+#define ORANGEBUS_PWR_RETRY_MS       10000
 /* A missed "ignition off" broadcast must not keep the board on forever: after
  * this much total bus silence the car is asleep whatever we last heard. */
 #define ORANGEBUS_PWR_IGN_STALE_MS  600000
