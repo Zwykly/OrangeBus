@@ -1,5 +1,6 @@
 #include "power_manager.h"
 #include <stdlib.h>
+#include <stdio.h>
 #include "board_config.h"
 #include "ibus.h"
 #include "ibus_config.h"
@@ -187,12 +188,17 @@ void power_manager_request_off(power_manager_t *pm)
 
 void power_manager_print_status(const power_manager_t *pm)
 {
-    if (!pm) {
-        ESP_LOGI(TAG, "Power manager not running");
-        return;
-    }
+    char status[128];
+    power_manager_format_status(pm, status, sizeof(status));
+    ESP_LOGI(TAG, "%s", status);
+}
+
+int power_manager_format_status(const power_manager_t *pm, char *out, size_t outSize)
+{
+    if (!out || outSize == 0) return 0;
+    if (!pm) return snprintf(out, outSize, "not running");
     uint32_t now = now_ms();
-    ESP_LOGI(TAG, "state=%s gate=%d idle=%ds up=%lus busIdle=%lus blocked=%s failedOff=%lu",
+    return snprintf(out, outSize, "state=%s gate=%d idle=%ds up=%lus busIdle=%lus blocked=%s failedOff=%lu",
         pm->state == PM_RUNNING ? "RUNNING" : "POWERING_OFF",
         ibus_config_get(pm->d.config, "pwr_gate"),
         ibus_config_get(pm->d.config, "pwr_idle_s"),

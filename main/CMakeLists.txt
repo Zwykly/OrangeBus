@@ -2,6 +2,7 @@ idf_component_register(
 SRCS
     "main.c"
     "app/app.c"
+    "app/app_debug.c"
     "ibus/ibus_driver.c"
     "ibus/ibus_protocol.c"
     "ibus/ibus_debug.c"

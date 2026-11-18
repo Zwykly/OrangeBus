@@ -1,4 +1,6 @@
 #include "app.h"
+#include "app_private.h"
+#include "app_debug.h"
 #include "orangebus.h"
 #include "audio_output.h"
 #include "avrcp_controller.h"
@@ -30,39 +32,10 @@
 
 #define TAG "ORANGEBUS"
 
-/* Kontekst aplikacji - agreguje wszystkie moduly i stan komunikacji */
-typedef struct {
-    ibus_t *ibus;
-    ibus_config_t *config;
-    cdc_t *cdc;
-    tel_t *tel;
-    ui_cd53_t *uiCd53;
-    ui_mir_t *uiMir;
-    ui_mid_t *uiMid;
-    ui_bmbt_t *uiBmbt;
-    comfort_t *comfort;
-    avrcp_controller_t *avrcp;
-    a2dp_sink_t *a2dp;
-    hfp_client_t *hfp;
-    audio_output_t *audio;
-    power_manager_t *power;
-    orangebus_a2dp_state_t lastA2dpState;
-    orangebus_hfp_state_t lastHfpState;
-    char lastTitle[81];
-    char lastArtist[81];
-    char lastCallerId[TEL_CALLER_ID_MAX];
-    volatile bool uiModeChanged;
-    /* Set once Bluetooth, audio and the power manager exist (release store).
-     * Until then ibus_task and the I-BUS callbacks must not touch them. */
-    volatile bool btReady;
-    bool mflVoiceHeld;   /* R/T button was held: suppress the release action */
-} ibus_ctx_t;
-
 /* TODO: Globalna instancja kontekstu - wzorzec singleton wymagany przez model
  * callbackow ESP-IDF. Do refaktoryzacji gdyby zaszla potrzeba wielu instancji. */
 static ibus_ctx_t *s_ibus_ctx = NULL;
 
-static void set_active_ui(ibus_ctx_t *ic);
 
 static bool bt_ready(const ibus_ctx_t *ic)
 {
@@ -245,7 +218,7 @@ static void on_door_lock(uint8_t *data, uint8_t len)
 }
 
 /* Aktywuje interfejs UI zgodnie z konfiguracja (ui_mode), deaktywuje pozostale */
-static void set_active_ui(ibus_ctx_t *ic)
+void set_active_ui(ibus_ctx_t *ic)
 {
     uint8_t uiMode = ibus_config_get(ic->config, "ui_mode");
     ui_cd53_set_active(ic->uiCd53, uiMode == ORANGEBUS_UI_MODE_CD53);
@@ -257,7 +230,7 @@ static void set_active_ui(ibus_ctx_t *ic)
 /* Formatuje metadane utworu i wysyla do aktywnego interfejsu UI.
  * metaMode steruje formatem wyswietlania: 0=tytul-artysta, 1=artysta-tytul,
  * 2=tytul, 3=tytul|artysta */
-static void send_metadata_to_ui(ibus_ctx_t *ic, const orangebus_metadata_t *meta, bool playing)
+void send_metadata_to_ui(ibus_ctx_t *ic, const orangebus_metadata_t *meta, bool playing)
 {
     if (!meta) return;
     uint8_t uiMode = ibus_config_get(ic->config, "ui_mode");
@@ -428,6 +401,9 @@ static void ibus_task(void *arg)
             }
         }
 
+        /* DEBUG:* commands from SPP run here, next to the real RX handlers. */
+        if (bt_ready(ic)) app_debug_poll(ic);
+
         /* Event-driven idle: wake early on UART RX, else re-check 100 ms
          * ticks at 10 ms granularity (CODE_REVIEW 3.3). */
         if (!ibus_is_debug_mode(ic->ibus)) {
@@ -534,7 +510,7 @@ void app_run(void)
 
     /* Time-critical bus task runs above CLI/SPP so radio polls are not
      * delayed by command parsing (CODE_REVIEW 3.5). */
-    if (xTaskCreate(ibus_task, "ibus_task", 5120, ic, 6, NULL) != pdPASS) {
+    if (xTaskCreate(ibus_task, "ibus_task", 6144, ic, 6, NULL) != pdPASS) {
         ESP_LOGE(TAG, "ibus_task create failed");
     }
     ESP_LOGI(TAG, "I-BUS active on UART2 (9600 8E1), starting Bluetooth...");
@@ -588,6 +564,9 @@ void app_run(void)
 
     spp_server_t *spp = spp_server_create(eq, ibus, cdc, tel, ibusConfig, comfort, avrcp, &ic->uiModeChanged);
     spp_server_set_eq_state(spp, eqState);
+    ic->eq = eq;
+    ic->spp = spp;
+    app_debug_init(ic);
     ret = spp_server_init(spp);
     ESP_LOGI(TAG, "SPP server init: %s", esp_err_to_name(ret));
 

@@ -30,6 +30,8 @@ void ibus_send_gt_clear(ibus_t *ibus);
 void ibus_send_business_nav_title(ibus_t *ibus, const char *text);
 void ibus_send_dsp_config(ibus_t *ibus, uint8_t mode);
 /* Tick time (ms) of the last valid frame from another module (boot time if none). */
+/* Debug: dispatch a fake frame from another module. ibus_task only. */
+void ibus_inject_packet(ibus_t *ibus, uint8_t src, uint8_t dst, uint8_t cmd, const uint8_t *data, uint8_t dataLen);
 uint32_t ibus_get_last_rx_ms(const ibus_t *ibus);
 bool ibus_is_debug_mode(const ibus_t *ibus);
 void ibus_set_debug_mode(ibus_t *ibus, bool enabled);

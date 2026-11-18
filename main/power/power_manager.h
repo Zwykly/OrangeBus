@@ -2,6 +2,7 @@
 #define POWER_MANAGER_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include "orangebus.h"
 
 /* Switches the whole board off through the ATA663254 (MIKROE-2872 Click) once
@@ -27,5 +28,7 @@ void power_manager_tick(power_manager_t *pm);
 /* CLI test hook: skip the policy and try to power off now. */
 void power_manager_request_off(power_manager_t *pm);
 void power_manager_print_status(const power_manager_t *pm);
+/* Same text as power_manager_print_status(); returns snprintf's result. */
+int power_manager_format_status(const power_manager_t *pm, char *out, size_t outSize);
 
 #endif

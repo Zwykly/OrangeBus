@@ -1,6 +1,7 @@
 #include "ibus_config.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 #include "esp_log.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -111,4 +112,21 @@ void ibus_config_set(ibus_config_t *cfg, const char *key, uint8_t val)
     if (nvs_set_u8(cfg->nvs_handle, key, val) != ESP_OK) return;
     if (nvs_commit(cfg->nvs_handle) != ESP_OK) return;
     if (idx >= 0) cfg->cache[idx] = val;
+}
+
+bool ibus_config_has_key(const char *key)
+{
+    return key && find_index(key) >= 0;
+}
+
+int ibus_config_format(ibus_config_t *cfg, char *out, size_t outSize)
+{
+    if (!out || outSize == 0) return 0;
+    int pos = 0;
+    out[0] = '\0';
+    for (int i = 0; i < (int)NUM_DEFAULTS && pos < (int)outSize; i++) {
+        pos += snprintf(out + pos, outSize - pos, "%s%s=%u", i ? "," : "",
+                        s_defaults[i].key, ibus_config_get(cfg, s_defaults[i].key));
+    }
+    return pos < (int)outSize ? pos : (int)outSize - 1;
 }

@@ -348,6 +348,27 @@ void ibus_process(ibus_t *ibus)
     ibus_tx_check_echoes(ibus, drainStartMs);
 }
 
+/* Debug hook: runs a frame through the same dispatcher as real RX, as if
+ * another module had sent it. Must be called from ibus_task (the handlers
+ * are not thread safe). Nothing reaches the wire except the replies the
+ * handlers would send anyway, and it does not count as bus activity, so it
+ * cannot keep the board powered. */
+void ibus_inject_packet(ibus_t *ibus, uint8_t src, uint8_t dst, uint8_t cmd, const uint8_t *data, uint8_t dataLen)
+{
+    if (!ibus || dataLen > ORANGEBUS_IBUS_MAX_PKT - IBUS_MIN_FRAME_LEN) return;
+    uint8_t pkt[ORANGEBUS_IBUS_MAX_PKT];
+    uint8_t len = dataLen + IBUS_MIN_FRAME_LEN;
+    pkt[ORANGEBUS_IBUS_PKT_SRC] = src;
+    pkt[ORANGEBUS_IBUS_PKT_LEN] = len - 2;
+    pkt[ORANGEBUS_IBUS_PKT_DST] = dst;
+    pkt[ORANGEBUS_IBUS_PKT_CMD] = cmd;
+    if (dataLen > 0) memcpy(&pkt[ORANGEBUS_IBUS_PKT_DB1], data, dataLen);
+    pkt[len - 1] = ibus_crc(pkt, len - 1);
+    ESP_LOGI(TAG, "[INJECT] %s->%s %s", ibus_describe_src(src), ibus_describe_dst(dst),
+             ibus_describe_cmd(src, dst, cmd));
+    process_packet(ibus, pkt, len);
+}
+
 uint32_t ibus_get_last_rx_ms(const ibus_t *ibus)
 {
     return ibus ? ibus->lastRxFrameMs : 0;
