@@ -20,8 +20,6 @@
 /* A gap longer than this between two bytes means the previous frame was
  * cut short - start assembling a new one. */
 #define IBUS_RX_INTER_BYTE_TIMEOUT_MS 50
-/* Our own frame echoed back by the transceiver arrives within this window. */
-#define IBUS_ECHO_WINDOW_MS 100
 
 static bool ibus_len_field_valid(uint8_t pktLen)
 {
@@ -126,6 +124,7 @@ ibus_t *ibus_create(ibus_config_t *config)
     ibus_t *ibus = calloc(1, sizeof(ibus_t));
     if (!ibus) return NULL;
     ibus->config = config;
+    portMUX_INITIALIZE(&ibus->txHistLock);
     ibus->txMutex = xSemaphoreCreateMutex();
     if (!ibus->txMutex) {
         free(ibus);
@@ -204,6 +203,16 @@ void ibus_register_callback(ibus_t *ibus, orangebus_ibus_event_t event, orangebu
     }
 }
 
+/* RX overflow: buffered bytes are incomplete, start over. Echoes of our own
+ * frames may have been dropped too, so stop waiting for them. */
+static void ibus_rx_overflow(ibus_t *ibus)
+{
+    ibus->rxLen = 0;
+    uart_flush_input(ORANGEBUS_IBUS_UART_NUM);
+    xQueueReset(ibus->uartQueue);
+    ibus_tx_forget_pending(ibus);
+}
+
 /* Drains pending UART events without blocking. Returns true when a data
  * event was seen. Overflow/buffer-full events reset the assembler so a noisy
  * bus cannot wedge the parser (CODE_REVIEW 3.3). */
@@ -219,9 +228,7 @@ static bool ibus_drain_events(ibus_t *ibus)
             break;
         case UART_FIFO_OVF:
         case UART_BUFFER_FULL:
-            ibus->rxLen = 0;
-            uart_flush_input(ORANGEBUS_IBUS_UART_NUM);
-            xQueueReset(ibus->uartQueue);
+            ibus_rx_overflow(ibus);
             break;
         case UART_PARITY_ERR:
         case UART_FRAME_ERR:
@@ -248,9 +255,7 @@ bool ibus_wait_for_data(ibus_t *ibus, uint32_t timeout_ms)
     }
     bool dataSeen = (evt.type == UART_DATA);
     if (evt.type == UART_FIFO_OVF || evt.type == UART_BUFFER_FULL) {
-        ibus->rxLen = 0;
-        uart_flush_input(ORANGEBUS_IBUS_UART_NUM);
-        xQueueReset(ibus->uartQueue);
+        ibus_rx_overflow(ibus);
     }
     if (!dataSeen) dataSeen = ibus_drain_events(ibus);
     return dataSeen;
@@ -271,14 +276,9 @@ static void ibus_rx_consume(ibus_t *ibus, uint8_t count)
  * echo of our own transmission, otherwise hand it to the dispatcher. */
 static void ibus_rx_handle_frame(ibus_t *ibus, uint8_t frameLen, uint32_t now)
 {
-    /* Echo filter: most transceivers loop our own TX back on RX. Snapshot the
-     * TX fields once - another task may update them while we compare. */
-    uint8_t lastTxLen = ibus->lastTxLen;
-    uint32_t lastTxMs = ibus->lastTxMs;
-    bool isEcho = (lastTxLen == frameLen
-        && (now - lastTxMs) <= IBUS_ECHO_WINDOW_MS
-        && memcmp(ibus->rxBuf, ibus->lastTxBuf, frameLen) == 0);
-    if (isEcho) return;
+    (void)now;
+    /* Echo filter: the transceiver loops our own TX back on RX. */
+    if (ibus_tx_match_echo(ibus, ibus->rxBuf, frameLen)) return;
 
     if (!ibus->firstFrameSeen) {
         /* The bus is alive (the car woke up, or we booted into a running car). */
@@ -320,6 +320,7 @@ void ibus_process(ibus_t *ibus)
     if (!ibus) return;
     if (ibus->debugMode) return;
     if (!ibus->uart_installed) return;
+    uint32_t drainStartMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
     ibus_drain_events(ibus);
     uint8_t chunk[32];
     int readLen;
@@ -339,6 +340,7 @@ void ibus_process(ibus_t *ibus)
             ibus_rx_parse_buffer(ibus, now);
         }
     }
+    ibus_tx_check_echoes(ibus, drainStartMs);
 }
 
 bool ibus_is_debug_mode(const ibus_t *ibus)

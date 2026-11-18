@@ -14,6 +14,84 @@
  * 10 ms ticks, so the idle threshold must be >= 1 tick to be observable. */
 #define IBUS_TX_IDLE_MS 10
 #define IBUS_TX_DEFER_RETRIES 5
+/* Echo check: after the TX finished, give the last bytes this long to pass the
+ * UART RX timeout (~10 bit times) and reach the driver buffer, plus one tick. */
+#define IBUS_ECHO_SETTLE_MS 50
+/* Records older than this are dropped unchecked (e.g. debug mode was on). */
+#define IBUS_ECHO_STALE_MS 1000
+
+static uint32_t now_ms(void)
+{
+    return xTaskGetTickCount() * portTICK_PERIOD_MS;
+}
+
+/* Registers a frame BEFORE it goes out, so ibus_task can recognise the echo
+ * even if it reads it while the sending task is still waiting for TX done. */
+static ibus_tx_rec_t *tx_record_start(ibus_t *ibus, const uint8_t *buf, uint8_t len)
+{
+    taskENTER_CRITICAL(&ibus->txHistLock);
+    ibus_tx_rec_t *rec = &ibus->txHist[ibus->txHistNext];
+    ibus->txHistNext = (ibus->txHistNext + 1) % IBUS_TX_HISTORY;
+    memcpy(rec->buf, buf, len);
+    rec->len = len;
+    rec->doneMs = 0;
+    rec->pending = true;
+    taskEXIT_CRITICAL(&ibus->txHistLock);
+    return rec;
+}
+
+static void tx_record_done(ibus_t *ibus, ibus_tx_rec_t *rec)
+{
+    uint32_t t = now_ms();
+    taskENTER_CRITICAL(&ibus->txHistLock);
+    rec->doneMs = t ? t : 1;
+    taskEXIT_CRITICAL(&ibus->txHistLock);
+}
+
+bool ibus_tx_match_echo(ibus_t *ibus, const uint8_t *frame, uint8_t len)
+{
+    bool match = false;
+    taskENTER_CRITICAL(&ibus->txHistLock);
+    for (int i = 0; i < IBUS_TX_HISTORY && !match; i++) {
+        ibus_tx_rec_t *rec = &ibus->txHist[i];
+        if (rec->pending && rec->len == len && memcmp(rec->buf, frame, len) == 0) {
+            rec->pending = false;
+            match = true;
+        }
+    }
+    taskEXIT_CRITICAL(&ibus->txHistLock);
+    return match;
+}
+
+void ibus_tx_forget_pending(ibus_t *ibus)
+{
+    taskENTER_CRITICAL(&ibus->txHistLock);
+    for (int i = 0; i < IBUS_TX_HISTORY; i++) {
+        if (ibus->txHist[i].doneMs != 0) ibus->txHist[i].pending = false;
+    }
+    taskEXIT_CRITICAL(&ibus->txHistLock);
+}
+
+/* RX was fully drained at drainStartMs. A frame that finished sending at least
+ * IBUS_ECHO_SETTLE_MS before that and is still pending lost its echo (bus
+ * collision, transceiver asleep or missing). */
+void ibus_tx_check_echoes(ibus_t *ibus, uint32_t drainStartMs)
+{
+    uint32_t missing = 0;
+    taskENTER_CRITICAL(&ibus->txHistLock);
+    for (int i = 0; i < IBUS_TX_HISTORY; i++) {
+        ibus_tx_rec_t *rec = &ibus->txHist[i];
+        if (!rec->pending || rec->doneMs == 0) continue;
+        int32_t age = (int32_t)(drainStartMs - rec->doneMs);
+        if (age < IBUS_ECHO_SETTLE_MS) continue;
+        rec->pending = false;
+        if (age < IBUS_ECHO_STALE_MS) missing++;
+    }
+    taskEXIT_CRITICAL(&ibus->txHistLock);
+    if (missing) {
+        ESP_LOGD(TAG, "%lu sent frame(s) without echo", (unsigned long)missing);
+    }
+}
 
 /* Wysyla surowy bufor: w trybie debug loguje z opisem, w normalnym trybie zapisuje na UART.
  * Serialized by txMutex so ibus_task, spp_cmd_task and CLI cannot interleave. */
@@ -41,15 +119,14 @@ void ibus_send_raw(ibus_t *ibus, const uint8_t *buf, uint8_t len)
      * bus cannot stall the caller forever.
      * NOTE: HZ=100 quantizes timing to 10 ms ticks, hence a full-tick delay. */
     for (int i = 0; i < IBUS_TX_DEFER_RETRIES; i++) {
-        uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
-        if ((now - ibus->rxLastByte) >= IBUS_TX_IDLE_MS) break;
+        if ((now_ms() - ibus->rxLastByte) >= IBUS_TX_IDLE_MS) break;
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    ibus_tx_rec_t *rec = tx_record_start(ibus, buf, len);
     uart_write_bytes(ORANGEBUS_IBUS_UART_NUM, buf, len);
-    uart_wait_tx_done(ORANGEBUS_IBUS_UART_NUM, pdMS_TO_TICKS(50));
-    memcpy(ibus->lastTxBuf, buf, len);
-    ibus->lastTxLen = len;
-    ibus->lastTxMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    /* 64 bytes at 9600 8E1 take ~73 ms on the wire. */
+    uart_wait_tx_done(ORANGEBUS_IBUS_UART_NUM, pdMS_TO_TICKS(100));
+    tx_record_done(ibus, rec);
     if (ibus->txMutex) xSemaphoreGive(ibus->txMutex);
 }
 

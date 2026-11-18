@@ -16,7 +16,9 @@
 
 #define ORANGEBUS_IBUS_UART_NUM UART_NUM_2
 #define ORANGEBUS_IBUS_BAUD 9600
-#define ORANGEBUS_IBUS_RX_BUF_SIZE 256
+/* Holds the echoes of a whole TX burst sent from ibus_task (BMBT dashboard:
+ * ~7 frames, up to ~350 bytes) plus foreign traffic arriving meanwhile. */
+#define ORANGEBUS_IBUS_RX_BUF_SIZE 1024
 #define ORANGEBUS_IBUS_TX_BUF_SIZE 128
 #define ORANGEBUS_IBUS_MAX_PKT 64
 

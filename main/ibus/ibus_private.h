@@ -8,17 +8,29 @@
 
 #define IBUS_UART_QUEUE_LEN 20
 
+/* Frames we sent whose echo has not been seen yet. ibus_task may send a burst
+ * (the BMBT dashboard is ~7 frames) before it reads the echoes back, so one
+ * "last TX" slot is not enough. */
+#define IBUS_TX_HISTORY 8
+
+typedef struct {
+    uint8_t buf[ORANGEBUS_IBUS_MAX_PKT];
+    uint8_t len;
+    bool pending;       /* echo not seen yet */
+    uint32_t doneMs;    /* TX finished (0 = still being written) */
+} ibus_tx_rec_t;
+
 /* Definicja struktury ibus_t - wspoldzielona miedzy modulami implementacji */
 struct ibus_t {
     uint8_t rxBuf[ORANGEBUS_IBUS_MAX_PKT];
     uint8_t rxLen;
     uint32_t rxLastByte;
     orangebus_ibus_cb_t callbacks[ORANGEBUS_IBUS_EVT_COUNT];
-    uint8_t txBuf[ORANGEBUS_IBUS_MAX_PKT];
     SemaphoreHandle_t txMutex;
-    uint8_t lastTxBuf[ORANGEBUS_IBUS_MAX_PKT];
-    uint8_t lastTxLen;
-    uint32_t lastTxMs;
+    /* Written by any sending task, matched by ibus_task: guarded by txHistLock. */
+    ibus_tx_rec_t txHist[IBUS_TX_HISTORY];
+    uint8_t txHistNext;
+    portMUX_TYPE txHistLock;
     QueueHandle_t uartQueue;
     bool debugMode;
     bool uart_installed;
@@ -28,6 +40,14 @@ struct ibus_t {
 
 /* Wysyla surowy bufor na UART lub loguje w trybie debug - implementacja w ibus_protocol.c */
 void ibus_send_raw(ibus_t *ibus, const uint8_t *buf, uint8_t len);
+
+/* Our own frame echoed back by the transceiver: matched against txHist. */
+bool ibus_tx_match_echo(ibus_t *ibus, const uint8_t *frame, uint8_t len);
+/* RX data was lost (FIFO/buffer overflow): echoes can no longer be checked. */
+void ibus_tx_forget_pending(ibus_t *ibus);
+/* Called after RX was drained at drainStartMs: settles records whose echo
+ * must have arrived by now. */
+void ibus_tx_check_echoes(ibus_t *ibus, uint32_t drainStartMs);
 
 /* Opisowe nazwy urzadzen i komend dla logow debug - implementacja w ibus_debug.c */
 const char *ibus_describe_src(uint8_t src);
