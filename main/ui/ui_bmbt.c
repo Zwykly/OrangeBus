@@ -133,7 +133,7 @@ void ui_bmbt_on_ignition(ui_bmbt_t *ui, bool on)
 void ui_bmbt_clear(ui_bmbt_t *ui)
 {
     if (!ui) return;
-    if (ui->active) {
+    if (ui->active && ui->ignitionOn) {
         ibus_send_gt_clear(ui->ibus);
     }
 }

@@ -63,7 +63,8 @@ void ui_cd53_show_title(ui_cd53_t *ui, const char *text)
     if (!ui || !text) return;
     strncpy(ui->displayText, text, sizeof(ui->displayText) - 1);
     ui->displayText[sizeof(ui->displayText) - 1] = '\0';
-    if (ui->active) {
+    /* Only into an awake bus: the phone may change track with the key out. */
+    if (ui->active && ui->ignitionOn) {
         ibus_send_tel_title_text(ui->ibus, ORANGEBUS_IBUS_TEL_TITLE_DEFAULT,
             ui->displayText, ORANGEBUS_IBUS_TEL_TITLE_OPT_SET);
         ui->lastMetaTime = xTaskGetTickCount() * portTICK_PERIOD_MS;
@@ -75,7 +76,7 @@ void ui_cd53_clear(ui_cd53_t *ui)
 {
     if (!ui) return;
     memset(ui->displayText, 0, sizeof(ui->displayText));
-    if (ui->active) {
+    if (ui->active && ui->ignitionOn) {
         ibus_send_tel_title_text(ui->ibus, ORANGEBUS_IBUS_TEL_TITLE_DEFAULT,
             "", ORANGEBUS_IBUS_TEL_TITLE_OPT_SET);
     }
@@ -85,10 +86,14 @@ void ui_cd53_clear(ui_cd53_t *ui)
 void ui_cd53_on_ignition(ui_cd53_t *ui, bool on)
 {
     if (!ui) return;
-    ui->ignitionOn = on;
-    if (!on && ui->active) {
-        ui_cd53_clear(ui);
+    if (!on && ui->ignitionOn && ui->active) {
+        /* Blank the display while the bus is still awake, but keep the text:
+         * the next tick shows it again once the ignition is back on. */
+        ibus_send_tel_title_text(ui->ibus, ORANGEBUS_IBUS_TEL_TITLE_DEFAULT,
+            "", ORANGEBUS_IBUS_TEL_TITLE_OPT_SET);
+        ui->lastMetaTime = 0;
     }
+    ui->ignitionOn = on;
 }
 
 /* Ustawia aktywność UI CD53 */

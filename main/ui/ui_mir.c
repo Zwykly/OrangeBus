@@ -63,7 +63,8 @@ void ui_mir_show_title(ui_mir_t *ui, const char *text)
     if (len > ORANGEBUS_IBUS_MIR_MAX_CHARS) len = ORANGEBUS_IBUS_MIR_MAX_CHARS;
     memcpy(ui->displayText, text, len);
     ui->displayText[len] = '\0';
-    if (ui->active) {
+    /* Only into an awake bus: the phone may change track with the key out. */
+    if (ui->active && ui->ignitionOn) {
         ibus_send_business_nav_title(ui->ibus, ui->displayText);
         ui->lastMetaTime = xTaskGetTickCount() * portTICK_PERIOD_MS;
     }
@@ -74,7 +75,7 @@ void ui_mir_clear(ui_mir_t *ui)
 {
     if (!ui) return;
     memset(ui->displayText, 0, sizeof(ui->displayText));
-    if (ui->active) {
+    if (ui->active && ui->ignitionOn) {
         ibus_send_business_nav_title(ui->ibus, "");
     }
 }
@@ -83,10 +84,13 @@ void ui_mir_clear(ui_mir_t *ui)
 void ui_mir_on_ignition(ui_mir_t *ui, bool on)
 {
     if (!ui) return;
-    ui->ignitionOn = on;
-    if (!on && ui->active) {
-        ui_mir_clear(ui);
+    if (!on && ui->ignitionOn && ui->active) {
+        /* Blank the display while the bus is still awake, but keep the text:
+         * the next tick shows it again once the ignition is back on. */
+        ibus_send_business_nav_title(ui->ibus, "");
+        ui->lastMetaTime = 0;
     }
+    ui->ignitionOn = on;
 }
 
 /* Ustawia aktywność UI MIR */
