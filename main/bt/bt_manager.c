@@ -1,6 +1,5 @@
 #include "bt_manager.h"
 #include "esp_log.h"
-#include "nvs_flash.h"
 #include "esp_bt.h"
 #include "esp_bt_main.h"
 #include "esp_bt_device.h"
@@ -43,23 +42,16 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
     }
 }
 
-/* Inicjalizuje menedzera Bluetooth: NVS, kontroler, Bluedroid, nazwe urzadzenia i bezpieczenstwo */
+/* Inicjalizuje menedzera Bluetooth: kontroler, Bluedroid, nazwe urzadzenia i bezpieczenstwo.
+ * NVS must already be initialised (app_run does it before the I-BUS start). */
 esp_err_t bt_manager_init(void)
 {
     esp_err_t ret;
 
-    ESP_LOGI(TAG, "[1/6] NVS init...");
-    ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(ret);
-
-    ESP_LOGI(TAG, "[2/6] Release BLE memory...");
+    ESP_LOGI(TAG, "[1/5] Release BLE memory...");
     ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_BLE));
 
-    ESP_LOGI(TAG, "[3/6] BT controller init...");
+    ESP_LOGI(TAG, "[2/5] BT controller init...");
     esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
     ret = esp_bt_controller_init(&bt_cfg);
     if (ret != ESP_OK) {
@@ -74,7 +66,7 @@ esp_err_t bt_manager_init(void)
         return ret;
     }
 
-    ESP_LOGI(TAG, "[4/6] Bluedroid init...");
+    ESP_LOGI(TAG, "[3/5] Bluedroid init...");
     esp_bluedroid_config_t bluedroid_cfg = BT_BLUEDROID_INIT_CONFIG_DEFAULT();
     ret = esp_bluedroid_init_with_cfg(&bluedroid_cfg);
     if (ret != ESP_OK) {
@@ -88,7 +80,7 @@ esp_err_t bt_manager_init(void)
         return ret;
     }
 
-    ESP_LOGI(TAG, "[5/6] Set device name + security...");
+    ESP_LOGI(TAG, "[4/5] Set device name + security...");
     esp_bt_gap_set_device_name("BMW-OrangeBus");
     esp_bt_gap_register_callback(gap_cb);
 
@@ -100,6 +92,6 @@ esp_err_t bt_manager_init(void)
     pin_code[0] = '1'; pin_code[1] = '2'; pin_code[2] = '3'; pin_code[3] = '4';
     esp_bt_gap_set_pin(pin_type, 4, pin_code);
 
-    ESP_LOGI(TAG, "[6/6] Profile init deferred to modules...");
+    ESP_LOGI(TAG, "[5/5] Profile init deferred to modules...");
     return ESP_OK;
 }
