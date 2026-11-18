@@ -44,6 +44,9 @@ typedef struct {
      * radio stops us, goes silent for APP_KL99_RAD_TIMEOUT_MS, or the IKE
      * reports a real ignition state. */
     bool kl99;
+    bool ignReported;   /* the IKE (or KL-99) has told us an ignition state */
+    bool btReleased;    /* ignition off: phone dropped, not connectable */
+    bool btIgnSynced;   /* ignition state applied to Bluetooth once it came up */
 } ibus_ctx_t;
 
 /* Aktywuje interfejs UI zgodnie z konfiguracja (ui_mode). ibus_task only. */

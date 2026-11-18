@@ -63,10 +63,55 @@ static void on_cdc_ping(uint8_t *data, uint8_t len)
     cdc_on_ping(s_ibus_ctx->cdc);
 }
 
+/* Like BlueBus HandlerIBusIKEIgnitionStatus: ignition off drops the phone
+ * and stops accepting connections, so nothing (A2DP playback in particular)
+ * keeps the board powered after the car is switched off. Ignition on makes us
+ * connectable again and pages the phone we had. Runs only once Bluetooth is
+ * up; ibus_task re-applies the state then (see bt_sync_ignition). */
+static void bt_follow_ignition(ibus_ctx_t *ic, bool on)
+{
+    if (!bt_ready(ic)) return;
+    if (!on) {
+        if (ic->btReleased) return;
+        ic->btReleased = true;
+        ESP_LOGI(TAG, "Ignition off: dropping the phone, Bluetooth not connectable");
+        a2dp_sink_disconnect(ic->a2dp);
+        hfp_client_disconnect(ic->hfp);
+        esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+    } else if (ic->btReleased) {
+        ic->btReleased = false;
+        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+        uint8_t bda[6];
+        if (a2dp_sink_get_peer(ic->a2dp, bda)
+            && a2dp_sink_get_state(ic->a2dp) < ORANGEBUS_A2DP_CONNECTED) {
+            ESP_LOGI(TAG, "Ignition on: reconnecting %02X:%02X:%02X:%02X:%02X:%02X",
+                     bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
+            a2dp_sink_connect(ic->a2dp, bda);
+            hfp_client_connect(ic->hfp, bda);
+        } else {
+            ESP_LOGI(TAG, "Ignition on: Bluetooth connectable");
+        }
+    }
+}
+
+/* ibus_task tick: an ignition state reported before Bluetooth was up (cold
+ * boot on a bus wake-up) is applied to it once. With no state reported (bench,
+ * no bus) Bluetooth stays connectable. */
+static void bt_sync_ignition(ibus_ctx_t *ic)
+{
+    if (ic->btIgnSynced || !bt_ready(ic)) return;
+    ic->btIgnSynced = true;
+    if (ic->ignReported) {
+        bt_follow_ignition(ic, cdc_is_ignition_on(ic->cdc));
+    }
+}
+
 /* Ignition state for every module. Used for real IKE broadcasts and for the
  * internal KL-99 state (BlueBus IBusSetInternalIgnitionStatus). */
 static void apply_ignition(ibus_ctx_t *ic, bool on)
 {
+    ic->ignReported = true;
+    bt_follow_ignition(ic, on);
     cdc_on_ignition(ic->cdc, on);
     tel_on_ignition(ic->tel, on);
     ui_cd53_on_ignition(ic->uiCd53, on);
@@ -423,6 +468,7 @@ static void ibus_task(void *arg)
         if (now - lastTick >= 100) {
             lastTick = now;
             kl99_tick(ic);
+            bt_sync_ignition(ic);
             cdc_tick(ic->cdc);
             tel_tick(ic->tel);
             ui_cd53_tick(ic->uiCd53);

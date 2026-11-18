@@ -1,5 +1,6 @@
 #include "a2dp_sink.h"
 #include <stdlib.h>
+#include <string.h>
 #include "audio_output.h"
 #include "esp_log.h"
 #include "esp_a2dp_api.h"
@@ -12,6 +13,8 @@ struct a2dp_sink_t {
     SemaphoreHandle_t lock;
     orangebus_a2dp_state_t state;
     audio_output_t *audio;
+    esp_bd_addr_t peer;     /* guarded by lock */
+    bool hasPeer;
 };
 
 static a2dp_sink_t *s_instance = NULL;
@@ -33,6 +36,10 @@ static void a2dp_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
     switch (event) {
     case ESP_A2D_CONNECTION_STATE_EVT:
         if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
+            if (sink->lock) xSemaphoreTake(sink->lock, portMAX_DELAY);
+            memcpy(sink->peer, param->conn_stat.remote_bda, sizeof(esp_bd_addr_t));
+            sink->hasPeer = true;
+            if (sink->lock) xSemaphoreGive(sink->lock);
             a2dp_sink_set_state(sink, ORANGEBUS_A2DP_CONNECTED);
             ESP_LOGI(TAG, "A2DP Connected");
         } else if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
@@ -133,6 +140,34 @@ void a2dp_sink_set_hfp_state_ref(a2dp_sink_t *sink, orangebus_hfp_state_t *ref)
 }
 
 /* Rejestruje callbacki A2DP w stosie Bluetooth i inicjalizuje sink */
+bool a2dp_sink_get_peer(a2dp_sink_t *sink, uint8_t bda[6])
+{
+    if (!sink || !bda) return false;
+    if (sink->lock) xSemaphoreTake(sink->lock, portMAX_DELAY);
+    bool has = sink->hasPeer;
+    if (has) memcpy(bda, sink->peer, sizeof(esp_bd_addr_t));
+    if (sink->lock) xSemaphoreGive(sink->lock);
+    return has;
+}
+
+void a2dp_sink_disconnect(a2dp_sink_t *sink)
+{
+    esp_bd_addr_t bda;
+    if (a2dp_sink_get_state(sink) < ORANGEBUS_A2DP_CONNECTED) return;
+    if (!a2dp_sink_get_peer(sink, bda)) return;
+    esp_err_t ret = esp_a2d_sink_disconnect(bda);
+    ESP_LOGI(TAG, "A2DP disconnect: %s", esp_err_to_name(ret));
+}
+
+void a2dp_sink_connect(a2dp_sink_t *sink, const uint8_t bda[6])
+{
+    if (!sink || !bda) return;
+    esp_bd_addr_t addr;
+    memcpy(addr, bda, sizeof(addr));
+    esp_err_t ret = esp_a2d_sink_connect(addr);
+    ESP_LOGI(TAG, "A2DP connect: %s", esp_err_to_name(ret));
+}
+
 esp_err_t a2dp_sink_register_callbacks(a2dp_sink_t *sink)
 {
     if (!sink) return ESP_ERR_INVALID_ARG;

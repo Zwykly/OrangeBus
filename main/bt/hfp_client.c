@@ -282,6 +282,22 @@ void hfp_client_redial(hfp_client_t *hf)
     }
 }
 
+void hfp_client_disconnect(hfp_client_t *hf)
+{
+    if (!hf || !hf->slc) return;
+    esp_err_t ret = esp_hf_client_disconnect(hf->peer_bda);
+    ESP_LOGI(TAG, "HFP disconnect: %s", esp_err_to_name(ret));
+}
+
+void hfp_client_connect(hfp_client_t *hf, const uint8_t bda[6])
+{
+    if (!hf || !bda || hf->slc) return;
+    esp_bd_addr_t addr;
+    memcpy(addr, bda, sizeof(addr));
+    esp_err_t ret = esp_hf_client_connect(addr);
+    ESP_LOGI(TAG, "HFP connect: %s", esp_err_to_name(ret));
+}
+
 void hfp_client_toggle_voice_recognition(hfp_client_t *hf)
 {
     if (!hf || hf->state < ORANGEBUS_HFP_CONNECTED) return;

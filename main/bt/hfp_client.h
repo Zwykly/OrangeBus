@@ -22,6 +22,11 @@ void hfp_client_reject(hfp_client_t *hf);
 void hfp_client_redial(hfp_client_t *hf);
 void hfp_client_toggle_voice_recognition(hfp_client_t *hf);
 
+/* Drops the HFP service level connection (no-op when not connected). */
+void hfp_client_disconnect(hfp_client_t *hf);
+/* Pages the given phone for HFP. */
+void hfp_client_connect(hfp_client_t *hf, const uint8_t bda[6]);
+
 esp_err_t hfp_client_register_callbacks(hfp_client_t *hf);
 
 #endif
