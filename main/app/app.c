@@ -63,10 +63,12 @@ static void on_cdc_ping(uint8_t *data, uint8_t len)
     cdc_on_ping(s_ibus_ctx->cdc);
 }
 
-/* Like BlueBus HandlerIBusIKEIgnitionStatus: ignition off drops the phone
- * and stops accepting connections, so nothing (A2DP playback in particular)
- * keeps the board powered after the car is switched off. Ignition on makes us
- * connectable again and pages the phone we had. Runs only once Bluetooth is
+/* Like BlueBus HandlerIBusIKEIgnitionStatus: ignition off drops the phone's
+ * audio links, so nothing (A2DP playback in particular) keeps the board
+ * powered after the car is switched off. Unlike BlueBus (whose debug console
+ * is a UART) we stay connectable - only hidden from discovery - because the
+ * SPP debug app must always be able to get back in. Ignition on makes us
+ * discoverable again and pages the phone we had. Runs only once Bluetooth is
  * up; ibus_task re-applies the state then (see bt_sync_ignition). */
 static void bt_follow_ignition(ibus_ctx_t *ic, bool on)
 {
@@ -74,10 +76,10 @@ static void bt_follow_ignition(ibus_ctx_t *ic, bool on)
     if (!on) {
         if (ic->btReleased) return;
         ic->btReleased = true;
-        ESP_LOGI(TAG, "Ignition off: dropping the phone, Bluetooth not connectable");
+        ESP_LOGI(TAG, "Ignition off: dropping A2DP/HFP, Bluetooth hidden (SPP still connectable)");
         a2dp_sink_disconnect(ic->a2dp);
         hfp_client_disconnect(ic->hfp);
-        esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
     } else if (ic->btReleased) {
         ic->btReleased = false;
         esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
