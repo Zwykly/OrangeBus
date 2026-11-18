@@ -407,7 +407,10 @@ void audio_output_hfp_recv_cb(audio_output_t *ao, const uint8_t *data, uint32_t 
         ao->sco_stereo_buf[i * 2]     = scaled;
         ao->sco_stereo_buf[i * 2 + 1] = scaled;
     }
-    i2s_channel_write(ao->tx_handle, ao->sco_stereo_buf, stereo_len, NULL, portMAX_DELAY);
+    /* BT stack context with the mutex held: bounded, like the A2DP path. A
+     * 240-sample block lasts 15 ms at 16 kHz, so 20 ms only drops on a stall. */
+    size_t written = 0;
+    i2s_channel_write(ao->tx_handle, ao->sco_stereo_buf, stereo_len, &written, pdMS_TO_TICKS(20));
 
     if (ao->mutex) xSemaphoreGive(ao->mutex);
 }
