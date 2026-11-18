@@ -6,6 +6,7 @@ SRCS
     "ibus/ibus_driver.c"
     "ibus/ibus_protocol.c"
     "ibus/ibus_debug.c"
+    "ibus/ibus_sniff.c"
     "ibus/ibus_config.c"
     "bt/bt_manager.c"
     "bt/a2dp_sink.c"

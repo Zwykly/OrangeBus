@@ -35,7 +35,7 @@ struct cli_t {
 /* Zadanie czytajace pojedyncze znaki z stdin i wywolujace komendy.
  * Komendy jednoliterowe: +/- glosnosc, m mute, p/s play/pause,
  * n/b next/prev, a/r/d HFP, v/V voice, h status, e/E EQ, i/I IBUS,
- * u/U/c/C konfiguracja UI/autoplay/komfort, P/z zasilanie */
+ * u/U/c/C konfiguracja UI/autoplay/komfort, P/z zasilanie, x sniffer CDC */
 static void serial_cmd_task(void *arg)
 {
     cli_t *cli = (cli_t *)arg;
@@ -144,7 +144,8 @@ static void serial_cmd_task(void *arg)
             }
             ESP_LOGI(TAG, " Keys: +/- vol, m mute, p/s play/pause, n/b next/prev");
             ESP_LOGI(TAG, "       a/r/d answer/reject/redial, v/V voice, e/E EQ");
-            ESP_LOGI(TAG, "       i/I ibus debug/status, u/U UI mode/autoplay, c/C comfort");
+            ESP_LOGI(TAG, "       i/I ibus debug/status, x CDC bus sniffer");
+            ESP_LOGI(TAG, "       u/U UI mode/autoplay, c/C comfort");
             ESP_LOGI(TAG, "       P power status, z force power-off");
             break;
         /* --- EQ (korektor) --- */
@@ -166,6 +167,13 @@ static void serial_cmd_task(void *arg)
             if (cli->ibus) {
                 ibus_set_debug_mode(cli->ibus, !ibus_is_debug_mode(cli->ibus));
                 ESP_LOGI(TAG, "IBUS Debug: %s", ibus_is_debug_mode(cli->ibus) ? "ON" : "OFF");
+            }
+            break;
+        case 'x':   /* CDC bus sniffer (persisted) */
+            if (cli->config) {
+                uint8_t on = ibus_config_get(cli->config, "ibus_sniff") ? 0 : 1;
+                ibus_config_set(cli->config, "ibus_sniff", on);
+                ESP_LOGI(TAG, "CDC bus sniffer: %s", on ? "ON" : "OFF");
             }
             break;
         case 'I':

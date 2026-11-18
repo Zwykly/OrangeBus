@@ -441,7 +441,7 @@ void app_run(void)
     ESP_LOGI(TAG, " n next, b prev, a answer, r reject, d redial");
     ESP_LOGI(TAG, " v voice (AVRCP), V voice (HFP), h status");
     ESP_LOGI(TAG, " e toggle EQ, E show EQ bands");
-    ESP_LOGI(TAG, " i ibus debug, I ibus status, u cycle UI mode");
+    ESP_LOGI(TAG, " i ibus debug, I ibus status, x CDC bus sniffer, u cycle UI mode");
     ESP_LOGI(TAG, " U autoplay, c blink, C locks+mirrors");
     ESP_LOGI(TAG, " P power status, z force power-off");
 

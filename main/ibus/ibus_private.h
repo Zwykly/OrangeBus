@@ -55,5 +55,11 @@ void ibus_tx_check_echoes(ibus_t *ibus, uint32_t drainStartMs);
 const char *ibus_describe_src(uint8_t src);
 const char *ibus_describe_dst(uint8_t dst);
 const char *ibus_describe_cmd(uint8_t src, uint8_t dst, uint8_t cmd);
+const char *ibus_device_name(uint8_t addr);
+
+/* CDC bus sniffer - implementacja w ibus_sniff.c. Logs a CDC-relevant frame
+ * when the "ibus_sniff" config key is set; force logs any frame regardless.
+ * dir: "RX", "TX", "TX*" (resend) or "INJ" (simulated). */
+void ibus_sniff(ibus_t *ibus, const char *dir, const uint8_t *frame, uint8_t len, bool force);
 
 #endif

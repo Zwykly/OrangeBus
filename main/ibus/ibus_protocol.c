@@ -156,6 +156,8 @@ static void send_raw_impl(ibus_t *ibus, const uint8_t *buf, uint8_t len, bool is
     }
     ibus_tx_rec_t *rec = tx_record_start(ibus, buf, len, isRetry);
     uart_write_bytes(ORANGEBUS_IBUS_UART_NUM, buf, len);
+    /* Logged while the frame is on the wire, so the 9600 baud TX covers it. */
+    ibus_sniff(ibus, isRetry ? "TX*" : "TX", buf, len, false);
     /* 64 bytes at 9600 8E1 take ~73 ms on the wire. */
     uart_wait_tx_done(ORANGEBUS_IBUS_UART_NUM, pdMS_TO_TICKS(100));
     tx_record_done(ibus, rec);

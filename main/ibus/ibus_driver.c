@@ -290,6 +290,7 @@ static void ibus_rx_handle_frame(ibus_t *ibus, uint8_t frameLen, uint32_t now)
         ibus->firstFrameSeen = true;
         dispatch_event(ibus, ORANGEBUS_IBUS_EVT_FIRST_FRAME, NULL, 0);
     }
+    ibus_sniff(ibus, "RX", ibus->rxBuf, frameLen, false);
     process_packet(ibus, ibus->rxBuf, frameLen);
 }
 
@@ -364,8 +365,7 @@ void ibus_inject_packet(ibus_t *ibus, uint8_t src, uint8_t dst, uint8_t cmd, con
     pkt[ORANGEBUS_IBUS_PKT_CMD] = cmd;
     if (dataLen > 0) memcpy(&pkt[ORANGEBUS_IBUS_PKT_DB1], data, dataLen);
     pkt[len - 1] = ibus_crc(pkt, len - 1);
-    ESP_LOGI(TAG, "[INJECT] %s->%s %s", ibus_describe_src(src), ibus_describe_dst(dst),
-             ibus_describe_cmd(src, dst, cmd));
+    ibus_sniff(ibus, "INJ", pkt, len, true);
     process_packet(ibus, pkt, len);
 }
 

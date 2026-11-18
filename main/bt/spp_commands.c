@@ -122,6 +122,12 @@ static void handle_ibus_cmd(spp_server_t *spp, const char *cmd)
     } else if (strncmp(cmd, "IBUS:DEBUG:OFF", 14) == 0) {
         ibus_set_debug_mode(spp->ibus, false);
         spp_send_response(spp, "OK:DEBUG_OFF\r\n");
+    } else if (strcmp(cmd, "IBUS:SNIFF:ON") == 0 || strcmp(cmd, "IBUS:SNIFF:OFF") == 0) {
+        /* CDC bus sniffer (CDC_BUS log tag). Persisted so it also covers the
+         * next boot; the lines reach SPP only with LOG:ON. */
+        bool on = (cmd[11] == 'O' && cmd[12] == 'N');
+        ibus_config_set(spp->config, "ibus_sniff", on ? 1 : 0);
+        spp_send_response(spp, on ? "OK:SNIFF_ON\r\n" : "OK:SNIFF_OFF\r\n");
     } else if (strncmp(cmd, "IBUS:TEL:CONNECT", 16) == 0) {
         tel_set_connected(spp->tel, true);
         spp_send_response(spp, "OK:TEL_CONN\r\n");
@@ -223,10 +229,11 @@ static void handle_ibus_cmd(spp_server_t *spp, const char *cmd)
             spp_send_response(spp, "ERR:FORMAT\r\n");
         }
     } else if (strncmp(cmd, "IBUS?", 5) == 0) {
-        char resp[128];
+        char resp[144];
         snprintf(resp, sizeof(resp),
-            "IBUS:DEBUG=%s,UI=%s,AUTOPLAY=%d,META=%d,BLINK=%d,LOCKS=%d,MIRRORS=%d\r\n",
+            "IBUS:DEBUG=%s,SNIFF=%s,UI=%s,AUTOPLAY=%d,META=%d,BLINK=%d,LOCKS=%d,MIRRORS=%d\r\n",
             ibus_is_debug_mode(spp->ibus) ? "ON" : "OFF",
+            ibus_config_get(spp->config, "ibus_sniff") ? "ON" : "OFF",
             ui_mode_str(ibus_config_get(spp->config, "ui_mode")),
             ibus_config_get(spp->config, "autoplay"),
             ibus_config_get(spp->config, "meta_mode"),
