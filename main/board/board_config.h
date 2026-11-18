@@ -19,7 +19,9 @@
 /* Holds the echoes of a whole TX burst sent from ibus_task (BMBT dashboard:
  * ~7 frames, up to ~350 bytes) plus foreign traffic arriving meanwhile. */
 #define ORANGEBUS_IBUS_RX_BUF_SIZE 1024
-#define ORANGEBUS_IBUS_TX_BUF_SIZE 128
+/* uart_driver_install() requires TX > 128 (the HW FIFO) or 0; 128 makes the
+ * install fail and leaves the I-BUS dead (no RX, no TX). */
+#define ORANGEBUS_IBUS_TX_BUF_SIZE 256
 #define ORANGEBUS_IBUS_MAX_PKT 64
 
 /* --- Power gating: GPIO27 -> BOB-12009 ch3 -> ATA663254 EN (Click mikroBUS CS) ---
