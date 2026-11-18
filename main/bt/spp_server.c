@@ -24,42 +24,57 @@ void spp_send_response(spp_server_t *spp, const char *msg)
 /* Zadanie przetwarzajace przychodzace komendy - budzone semaforem z callbacku
  * SPP zamiast sztywnego pollingu co 10 ms (CODE_REVIEW 3.3), z dostepem do
  * bufora serializowanym przez bufMutex (CODE_REVIEW 1.6). */
+/* Takes the first complete line (CR and/or LF terminated) out of cmd_buf.
+ * Runs under bufMutex. A full buffer without any line end can never complete,
+ * so it is discarded instead of blocking every later command. */
+static bool spp_take_line(spp_server_t *spp, char *line, size_t lineSize)
+{
+    int end = -1;
+    for (int i = 0; i < spp->cmd_len; i++) {
+        if (spp->cmd_buf[i] == '\r' || spp->cmd_buf[i] == '\n') {
+            end = i;
+            break;
+        }
+    }
+    if (end < 0) {
+        if (spp->cmd_len >= SPP_MAX_CMD - 1) {
+            ESP_LOGW(TAG, "SPP line too long, discarded");
+            spp->cmd_len = 0;
+        }
+        return false;
+    }
+    size_t copy = ((size_t)end < lineSize - 1) ? (size_t)end : lineSize - 1;
+    memcpy(line, spp->cmd_buf, copy);
+    line[copy] = '\0';
+    int skip = end + 1;
+    while (skip < spp->cmd_len && (spp->cmd_buf[skip] == '\r' || spp->cmd_buf[skip] == '\n')) {
+        skip++;
+    }
+    memmove(spp->cmd_buf, spp->cmd_buf + skip, spp->cmd_len - skip);
+    spp->cmd_len -= skip;
+    return true;
+}
+
 static void spp_cmd_task(void *arg)
 {
     spp_server_t *spp = (spp_server_t *)arg;
+    char line[SPP_MAX_CMD];
     while (1) {
         if (spp->dataReady) {
-            xSemaphoreTake(spp->dataReady, pdMS_TO_TICKS(10));
+            xSemaphoreTake(spp->dataReady, pdMS_TO_TICKS(100));
         } else {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
-        if (spp->bufMutex) xSemaphoreTake(spp->bufMutex, portMAX_DELAY);
-        if (spp->cmd_len > 0) {
-            spp->cmd_buf[spp->cmd_len] = '\0';
-
-            char *start = spp->cmd_buf;
-            while (*start) {
-                char *cr = strchr(start, '\r');
-                char *lf = strchr(start, '\n');
-                char *end = cr ? cr : lf;
-                if (!end) break;
-
-                *end = '\0';
-                if (end > start) {
-                    spp_process_line(spp, start);
-                }
-                start = end + 1;
-                while (*start == '\r' || *start == '\n') start++;
-            }
-
-            int remaining = spp->cmd_len - (int)(start - spp->cmd_buf);
-            if (remaining > 0 && start != spp->cmd_buf) {
-                memmove(spp->cmd_buf, start, remaining);
-            }
-            spp->cmd_len = remaining;
+        /* The mutex only guards the copy: commands run without it, so the
+         * BTC data callback (which never waits for it) does not drop the next
+         * lines while an I-BUS send or NVS write is in progress. */
+        while (1) {
+            if (spp->bufMutex) xSemaphoreTake(spp->bufMutex, portMAX_DELAY);
+            bool got = spp_take_line(spp, line, sizeof(line));
+            if (spp->bufMutex) xSemaphoreGive(spp->bufMutex);
+            if (!got) break;
+            if (line[0]) spp_process_line(spp, line);
         }
-        if (spp->bufMutex) xSemaphoreGive(spp->bufMutex);
-        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
