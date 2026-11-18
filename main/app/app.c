@@ -521,7 +521,8 @@ void app_run(void)
     ret = spp_server_init(spp);
     ESP_LOGI(TAG, "SPP server init: %s", esp_err_to_name(ret));
 
-    cli_t *cli_inst = cli_create(audio, avrcp, a2dp, hfp, eq, ibus, cdc, tel, ibusConfig);
+    cli_t *cli_inst = cli_create(audio, avrcp, a2dp, hfp, eq, ibus, cdc, tel, ibusConfig,
+                                &ic->uiModeChanged);
     cli_start(cli_inst);
 
     /* Time-critical bus task runs above CLI/SPP so radio polls are not

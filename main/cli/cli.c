@@ -27,6 +27,7 @@ struct cli_t {
     cdc_t *cdc;
     tel_t *tel;
     ibus_config_t *config;
+    volatile bool *uiModeChanged;   /* tells ibus_task to re-activate the UI */
 };
 
 /* Zadanie czytajace pojedyncze znaki z stdin i wywolujace komendy.
@@ -203,6 +204,7 @@ static void serial_cmd_task(void *arg)
                     if (modes[j] == cur) { next = modes[(j + 1) % 4]; break; }
                 }
                 ibus_config_set(cli->config, "ui_mode", next);
+                if (cli->uiModeChanged) *cli->uiModeChanged = true;
                 const char *str = "UNKNOWN";
                 switch (next) {
                 case ORANGEBUS_UI_MODE_CD53: str = "CD53"; break;
@@ -245,7 +247,8 @@ static void serial_cmd_task(void *arg)
 }
 
 /* Konstruktor CLI - wstrzykuje referencje do wszystkich modulow */
-cli_t *cli_create(audio_output_t *audio, avrcp_controller_t *avrcp, a2dp_sink_t *a2dp, hfp_client_t *hfp, eq_processor_t *eq, ibus_t *ibus, cdc_t *cdc, tel_t *tel, ibus_config_t *config)
+cli_t *cli_create(audio_output_t *audio, avrcp_controller_t *avrcp, a2dp_sink_t *a2dp, hfp_client_t *hfp, eq_processor_t *eq, ibus_t *ibus, cdc_t *cdc, tel_t *tel, ibus_config_t *config,
+                  volatile bool *uiModeChanged)
 {
     cli_t *cli = calloc(1, sizeof(cli_t));
     if (!cli) return NULL;
@@ -258,6 +261,7 @@ cli_t *cli_create(audio_output_t *audio, avrcp_controller_t *avrcp, a2dp_sink_t 
     cli->cdc = cdc;
     cli->tel = tel;
     cli->config = config;
+    cli->uiModeChanged = uiModeChanged;
     return cli;
 }
 
