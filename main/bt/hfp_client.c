@@ -14,6 +14,9 @@
 struct hfp_client_t {
     orangebus_hfp_state_t state;
     esp_bd_addr_t peer_bda;
+    bool slc;                               /* service level connection up */
+    esp_hf_call_status_t call_ind;          /* last +CIEV call indicator */
+    esp_hf_call_setup_status_t setup_ind;   /* last +CIEV callsetup indicator */
     bool sco_open;
     bool sco_is_msbc;
     bool a2dp_was_playing;
@@ -44,6 +47,69 @@ static uint32_t hfp_audio_send_cb(uint8_t *data, uint32_t len)
     return len;
 }
 
+static bool state_in_call(orangebus_hfp_state_t s)
+{
+    return s == ORANGEBUS_HFP_INCOMING || s == ORANGEBUS_HFP_OUTGOING || s == ORANGEBUS_HFP_ACTIVE;
+}
+
+/* A call started: pause the music and bring the call audio to us. */
+static void on_call_start(hfp_client_t *hf)
+{
+    hf->a2dp_was_playing = (a2dp_sink_get_state(hf->a2dp) == ORANGEBUS_A2DP_PLAYING);
+    if (hf->a2dp_was_playing) {
+        avrcp_controller_send_passthrough(hf->avrcp, ESP_AVRC_PT_CMD_PAUSE);
+    }
+    if (!hf->sco_open) {
+        esp_hf_client_connect_audio(hf->peer_bda);
+    }
+}
+
+/* The call is over (ended, rejected, missed or the phone disconnected). */
+static void on_call_end(hfp_client_t *hf)
+{
+    hf->caller_id[0] = '\0';
+    if (hf->sco_open && hf->slc) {
+        esp_hf_client_disconnect_audio(hf->peer_bda);
+    }
+    audio_output_switch_a2dp(hf->audio);
+    if (hf->a2dp_was_playing && a2dp_sink_get_state(hf->a2dp) >= ORANGEBUS_A2DP_CONNECTED) {
+        avrcp_controller_send_passthrough(hf->avrcp, ESP_AVRC_PT_CMD_PLAY);
+    }
+    hf->a2dp_was_playing = false;
+    ESP_LOGI(TAG, "Call ended");
+}
+
+/* The state is derived from the phone's indicators rather than from single
+ * events, so it does not depend on the order in which the phone sends RING,
+ * +CIEV and the SCO events (an open SCO link must never hide a ringing call -
+ * the MFL button would then end the call instead of answering it). */
+static void update_state(hfp_client_t *hf)
+{
+    orangebus_hfp_state_t prev = hf->state;
+    orangebus_hfp_state_t next;
+    if (!hf->slc) {
+        next = ORANGEBUS_HFP_IDLE;
+    } else if (hf->call_ind == ESP_HF_CALL_STATUS_CALL_IN_PROGRESS) {
+        next = ORANGEBUS_HFP_ACTIVE;
+    } else if (hf->setup_ind == ESP_HF_CALL_SETUP_STATUS_INCOMING) {
+        next = ORANGEBUS_HFP_INCOMING;
+    } else if (hf->setup_ind == ESP_HF_CALL_SETUP_STATUS_OUTGOING_DIALING
+               || hf->setup_ind == ESP_HF_CALL_SETUP_STATUS_OUTGOING_ALERTING) {
+        next = ORANGEBUS_HFP_OUTGOING;
+    } else if (hf->sco_open) {
+        next = ORANGEBUS_HFP_AUDIO_OPEN;
+    } else {
+        next = ORANGEBUS_HFP_CONNECTED;
+    }
+    if (next == prev) return;
+    hf->state = next;
+    if (!state_in_call(prev) && state_in_call(next)) {
+        on_call_start(hf);
+    } else if (state_in_call(prev) && !state_in_call(next)) {
+        on_call_end(hf);
+    }
+}
+
 /* Glowny callback zdarzen klienta HFP (polaczenie, SCO, rozmowy, CLIP, BVRA) */
 static void hfp_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_t *param)
 {
@@ -55,14 +121,18 @@ static void hfp_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param
         esp_hf_client_connection_state_t state = param->conn_stat.state;
         if (state == ESP_HF_CLIENT_CONNECTION_STATE_CONNECTED ||
             state == ESP_HF_CLIENT_CONNECTION_STATE_SLC_CONNECTED) {
-            hf->state = ORANGEBUS_HFP_CONNECTED;
+            hf->slc = true;
             memcpy(hf->peer_bda, param->conn_stat.remote_bda, sizeof(esp_bd_addr_t));
             ESP_LOGI(TAG, "HFP Connected");
         } else if (state == ESP_HF_CLIENT_CONNECTION_STATE_DISCONNECTED) {
+            hf->slc = false;
             hf->sco_open = false;
-            hf->state = ORANGEBUS_HFP_IDLE;
+            hf->vra_active = false;
+            hf->call_ind = ESP_HF_CALL_STATUS_NO_CALLS;
+            hf->setup_ind = ESP_HF_CALL_SETUP_STATUS_IDLE;
             ESP_LOGI(TAG, "HFP Disconnected");
         }
+        update_state(hf);
         break;
     }
     case ESP_HF_CLIENT_AUDIO_STATE_EVT: {
@@ -70,35 +140,30 @@ static void hfp_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param
         if (audio_state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_MSBC) {
             hf->sco_open = true;
             hf->sco_is_msbc = true;
-            hf->state = ORANGEBUS_HFP_AUDIO_OPEN;
             audio_output_switch_sco(hf->audio, true);
             ESP_LOGI(TAG, "SCO Audio Open (mSBC 16kHz)");
         } else if (audio_state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED) {
             hf->sco_open = true;
             hf->sco_is_msbc = false;
-            hf->state = ORANGEBUS_HFP_AUDIO_OPEN;
             audio_output_switch_sco(hf->audio, false);
             ESP_LOGI(TAG, "SCO Audio Open (CVSD 8kHz)");
         } else if (audio_state == ESP_HF_CLIENT_AUDIO_STATE_DISCONNECTED) {
             hf->sco_open = false;
-            if (hf->state == ORANGEBUS_HFP_ACTIVE || hf->state == ORANGEBUS_HFP_AUDIO_OPEN) {
-                hf->state = ORANGEBUS_HFP_CONNECTED;
-            }
+            /* Back to 44.1 kHz, or A2DP stays silent after a voice-assistant
+             * session or a call moved to the handset. */
+            audio_output_switch_a2dp(hf->audio);
             ESP_LOGI(TAG, "SCO Audio Closed");
         }
+        update_state(hf);
         break;
     }
     case ESP_HF_CLIENT_RING_IND_EVT:
         ESP_LOGI(TAG, "HFP Ring!");
-        if (hf->state == ORANGEBUS_HFP_CONNECTED || hf->state == ORANGEBUS_HFP_AUDIO_OPEN) {
-            hf->state = ORANGEBUS_HFP_INCOMING;
-            esp_hf_client_connect_audio(hf->peer_bda);
-            if (a2dp_sink_get_state(hf->a2dp) == ORANGEBUS_A2DP_PLAYING) {
-                hf->a2dp_was_playing = true;
-                avrcp_controller_send_passthrough(hf->avrcp, ESP_AVRC_PT_CMD_PAUSE);
-            } else {
-                hf->a2dp_was_playing = false;
-            }
+        /* Phones send +CIEV callsetup=1 before RING; fall back to RING alone. */
+        if (hf->call_ind != ESP_HF_CALL_STATUS_CALL_IN_PROGRESS
+            && hf->setup_ind != ESP_HF_CALL_SETUP_STATUS_INCOMING) {
+            hf->setup_ind = ESP_HF_CALL_SETUP_STATUS_INCOMING;
+            update_state(hf);
         }
         break;
     case ESP_HF_CLIENT_CLIP_EVT: {
@@ -110,49 +175,16 @@ static void hfp_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param
         }
         break;
     }
-    case ESP_HF_CLIENT_CIND_CALL_SETUP_EVT: {
-        esp_hf_call_setup_status_t cs = param->call_setup.status;
-        if (cs == ESP_HF_CALL_SETUP_STATUS_INCOMING) {
-            hf->state = ORANGEBUS_HFP_INCOMING;
-        } else if (cs == ESP_HF_CALL_SETUP_STATUS_OUTGOING_DIALING ||
-                   cs == ESP_HF_CALL_SETUP_STATUS_OUTGOING_ALERTING) {
-            hf->state = ORANGEBUS_HFP_OUTGOING;
-            esp_hf_client_connect_audio(hf->peer_bda);
-            if (a2dp_sink_get_state(hf->a2dp) == ORANGEBUS_A2DP_PLAYING) {
-                hf->a2dp_was_playing = true;
-                avrcp_controller_send_passthrough(hf->avrcp, ESP_AVRC_PT_CMD_PAUSE);
-            }
-        } else if (cs == ESP_HF_CALL_SETUP_STATUS_IDLE) {
-            if (hf->state == ORANGEBUS_HFP_INCOMING || hf->state == ORANGEBUS_HFP_OUTGOING) {
-                hf->state = ORANGEBUS_HFP_CONNECTED;
-            }
-        }
+    case ESP_HF_CLIENT_CIND_CALL_SETUP_EVT:
+        hf->setup_ind = param->call_setup.status;
+        update_state(hf);
         break;
-    }
     case ESP_HF_CLIENT_CIND_CALL_EVT:
-        if (param->call.status == ESP_HF_CALL_STATUS_NO_CALLS) {
-            hf->sco_open = false;
-            hf->caller_id[0] = '\0';
-            if (hf->state == ORANGEBUS_HFP_ACTIVE || hf->state == ORANGEBUS_HFP_AUDIO_OPEN) {
-                esp_hf_client_disconnect_audio(hf->peer_bda);
-                hf->state = ORANGEBUS_HFP_CONNECTED;
-                audio_output_switch_a2dp(hf->audio);
-            }
-            if (hf->a2dp_was_playing && a2dp_sink_get_state(hf->a2dp) >= ORANGEBUS_A2DP_CONNECTED) {
-                audio_output_switch_a2dp(hf->audio);
-                avrcp_controller_send_passthrough(hf->avrcp, ESP_AVRC_PT_CMD_PLAY);
-                hf->a2dp_was_playing = false;
-            }
-            ESP_LOGI(TAG, "Call ended");
-        } else if (param->call.status == ESP_HF_CALL_STATUS_CALL_IN_PROGRESS) {
-            if (hf->state == ORANGEBUS_HFP_INCOMING || hf->state == ORANGEBUS_HFP_OUTGOING) {
-                hf->state = ORANGEBUS_HFP_ACTIVE;
-                if (!hf->sco_open) {
-                    esp_hf_client_connect_audio(hf->peer_bda);
-                }
-            }
+        hf->call_ind = param->call.status;
+        if (hf->call_ind == ESP_HF_CALL_STATUS_CALL_IN_PROGRESS) {
             ESP_LOGI(TAG, "Call active");
         }
+        update_state(hf);
         break;
     case ESP_HF_CLIENT_BVRA_EVT:
         hf->vra_active = (param->bvra.value == ESP_HF_VR_STATE_ENABLED);
