@@ -70,6 +70,9 @@ static void process_packet(ibus_t *ibus, uint8_t *pkt, uint8_t len)
     uint8_t *data = &pkt[ORANGEBUS_IBUS_PKT_DB1];
 
     ESP_LOGD(TAG, "RX: SRC=%02X DST=%02X CMD=%02X LEN=%d", src, dst, cmd, dataLen);
+    if (src == ORANGEBUS_IBUS_DEV_RAD) {
+        ibus->lastRadFrameMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    }
 
     if (dst == ORANGEBUS_IBUS_DEV_CDC && cmd == ORANGEBUS_IBUS_CMD_MOD_STATUS_REQ) {
         /* "Are you there?" ping for the CD changer (radio: 68 03 18 01 72).
@@ -155,6 +158,7 @@ esp_err_t ibus_init(ibus_t *ibus)
     /* Set before anything can fail: the power manager measures bus silence
      * from here even when the UART is unavailable. */
     ibus->lastRxFrameMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    ibus->lastRadFrameMs = ibus->lastRxFrameMs;
 
     uart_config_t uart_config = {
         .baud_rate = ORANGEBUS_IBUS_BAUD,
@@ -427,6 +431,11 @@ void ibus_inject_packet(ibus_t *ibus, uint8_t src, uint8_t dst, uint8_t cmd, con
 uint32_t ibus_get_last_rx_ms(const ibus_t *ibus)
 {
     return ibus ? ibus->lastRxFrameMs : 0;
+}
+
+uint32_t ibus_get_last_rad_ms(const ibus_t *ibus)
+{
+    return ibus ? ibus->lastRadFrameMs : 0;
 }
 
 uint32_t ibus_get_last_rx_byte_ms(const ibus_t *ibus)

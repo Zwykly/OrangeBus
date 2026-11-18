@@ -39,6 +39,11 @@ typedef struct {
      * Until then ibus_task and the I-BUS callbacks must not touch them. */
     volatile bool btReady;
     bool mflVoiceHeld;   /* R/T button was held: suppress the release action */
+    /* KL-99 (BlueBus): the radio started CD playback while the IKE says the
+     * ignition is off (radio on, key out). Treated as ignition on until the
+     * radio stops us, goes silent for APP_KL99_RAD_TIMEOUT_MS, or the IKE
+     * reports a real ignition state. */
+    bool kl99;
 } ibus_ctx_t;
 
 /* Aktywuje interfejs UI zgodnie z konfiguracja (ui_mode). ibus_task only. */

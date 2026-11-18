@@ -49,6 +49,9 @@ void ibus_send_dsp_config(ibus_t *ibus, uint8_t mode);
 /* Debug: dispatch a fake frame from another module. ibus_task only. */
 void ibus_inject_packet(ibus_t *ibus, uint8_t src, uint8_t dst, uint8_t cmd, const uint8_t *data, uint8_t dataLen);
 uint32_t ibus_get_last_rx_ms(const ibus_t *ibus);
+/* Tick time (ms) of the last frame from the radio, injected ones included
+ * (boot time if none). Drives the KL-99 timeout, like BlueBus radLastMessage. */
+uint32_t ibus_get_last_rad_ms(const ibus_t *ibus);
 /* Tick time (ms) of the last raw byte on RX, echoes included (0 = never). */
 uint32_t ibus_get_last_rx_byte_ms(const ibus_t *ibus);
 /* Copies the RX counters. False when the UART is not installed. */

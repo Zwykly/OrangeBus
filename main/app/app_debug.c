@@ -138,7 +138,7 @@ static void cmd_status(ibus_ctx_t *ic, const char *arg)
           audio_output_is_muted(ic->audio),
           eq_processor_is_enabled(ic->eq) ? "ON" : "OFF",
           cdc_is_playing(ic->cdc) ? "PLAYING" : "STOPPED",
-          cdc_is_ignition_on(ic->cdc) ? "ON" : "OFF",
+          ic->kl99 ? "KL99" : (cdc_is_ignition_on(ic->cdc) ? "ON" : "OFF"),
           tel_is_connected(ic->tel),
           tel_is_call_active(ic->tel),
           ui_mode_name(ibus_config_get(ic->config, "ui_mode")),

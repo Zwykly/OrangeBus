@@ -63,6 +63,45 @@ static void on_cdc_ping(uint8_t *data, uint8_t len)
     cdc_on_ping(s_ibus_ctx->cdc);
 }
 
+/* Ignition state for every module. Used for real IKE broadcasts and for the
+ * internal KL-99 state (BlueBus IBusSetInternalIgnitionStatus). */
+static void apply_ignition(ibus_ctx_t *ic, bool on)
+{
+    cdc_on_ignition(ic->cdc, on);
+    tel_on_ignition(ic->tel, on);
+    ui_cd53_on_ignition(ic->uiCd53, on);
+    ui_mir_on_ignition(ic->uiMir, on);
+    ui_mid_on_ignition(ic->uiMid, on);
+    ui_bmbt_on_ignition(ic->uiBmbt, on);
+    comfort_on_ignition(ic->comfort, on);
+    if (on) {
+        set_active_ui(ic);
+    }
+}
+
+/* KL-99 ends after this long without any frame from the radio
+ * (BlueBus HANDLER_KL99_RAD_TIMEOUT_MILLIS). */
+#define APP_KL99_RAD_TIMEOUT_MS 60000
+
+static void kl99_set(ibus_ctx_t *ic, bool on)
+{
+    if (ic->kl99 == on) return;
+    ic->kl99 = on;
+    ESP_LOGW(TAG, "KL-99 %s (radio %s with the ignition off)", on ? "ON" : "OFF",
+             on ? "started CD playback" : "stopped or went silent");
+    apply_ignition(ic, on);
+}
+
+/* ibus_task tick: the radio went quiet, so it was switched off. */
+static void kl99_tick(ibus_ctx_t *ic)
+{
+    if (!ic->kl99) return;
+    uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    if ((now - ibus_get_last_rad_ms(ic->ibus)) >= APP_KL99_RAD_TIMEOUT_MS) {
+        kl99_set(ic, false);
+    }
+}
+
 /* Callback: radio -> CDC command (status poll, play, stop, next/prev...).
  * The CDC reply goes out first - the radio drops a changer that answers late -
  * then the matching Bluetooth action is queued. */
@@ -73,6 +112,12 @@ static void on_cdc_request(uint8_t *data, uint8_t len)
     cdc_on_request(ic->cdc, data, len);
 
     uint8_t command = data[0];
+    /* After the reply, so the radio never waits on it. */
+    if (command == ORANGEBUS_IBUS_CDC_CMD_START_PLAYING && !cdc_is_ignition_on(ic->cdc)) {
+        kl99_set(ic, true);
+    } else if (command == ORANGEBUS_IBUS_CDC_CMD_STOP_PLAYING && ic->kl99) {
+        kl99_set(ic, false);
+    }
     if (command == ORANGEBUS_IBUS_CDC_CMD_START_PLAYING) {
         ui_mid_on_cdc_start(ic->uiMid);
     } else if (command == ORANGEBUS_IBUS_CDC_CMD_STOP_PLAYING) {
@@ -169,16 +214,12 @@ static void on_ignition_status(uint8_t *data, uint8_t len)
     ibus_ctx_t *ic = s_ibus_ctx;
     if (len < 1) return;
     bool on = (data[0] != ORANGEBUS_IBUS_IGNITION_OFF);
-    cdc_on_ignition(ic->cdc, on);
-    tel_on_ignition(ic->tel, on);
-    ui_cd53_on_ignition(ic->uiCd53, on);
-    ui_mir_on_ignition(ic->uiMir, on);
-    ui_mid_on_ignition(ic->uiMid, on);
-    ui_bmbt_on_ignition(ic->uiBmbt, on);
-    comfort_on_ignition(ic->comfort, on);
-    if (on) {
-        set_active_ui(ic);
+    /* A real IKE state always wins over the internal KL-99 one. */
+    if (ic->kl99) {
+        ic->kl99 = false;
+        ESP_LOGI(TAG, "KL-99 cleared by the IKE (ignition %s)", on ? "on" : "off");
     }
+    apply_ignition(ic, on);
 }
 
 /* Callback: radio volume step (bit0 = up, high nibble = number of steps). */
@@ -381,6 +422,7 @@ static void ibus_task(void *arg)
         uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
         if (now - lastTick >= 100) {
             lastTick = now;
+            kl99_tick(ic);
             cdc_tick(ic->cdc);
             tel_tick(ic->tel);
             ui_cd53_tick(ic->uiCd53);

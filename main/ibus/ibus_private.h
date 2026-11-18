@@ -37,6 +37,7 @@ struct ibus_t {
     bool uart_installed;
     bool firstFrameSeen;   /* set on the first valid foreign frame since boot */
     uint32_t lastRxFrameMs; /* last valid, non-echo frame from another module */
+    uint32_t lastRadFrameMs; /* last frame from the radio (injected ones too) */
     /* Written by ibus_task only; 32-bit reads elsewhere are atomic on ESP32. */
     ibus_rx_stats_t rxStats;
     ibus_rx_stats_t rxStatsLogged; /* snapshot at the last error report */
