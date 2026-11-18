@@ -14,11 +14,46 @@
 /* TODO: Globalna instancja singleton - wymagana przez model callbackow ESP-IDF */
 static spp_server_t *s_instance = NULL;
 
-/* Wysyla tekst odpowiedzi do polaczonego klienta SPP */
+/* Queues text for the connected client; spp_tx_task does the actual write. */
+static esp_err_t spp_tx_push(spp_server_t *spp, const char *msg, TickType_t wait)
+{
+    if (!spp || !msg || !spp->txBuf) return ESP_ERR_INVALID_ARG;
+    if (!spp->connected) return ESP_ERR_INVALID_STATE;
+    size_t len = strlen(msg);
+    if (len == 0) return ESP_OK;
+    if (len > SPP_TX_BUF_SIZE / 2) len = SPP_TX_BUF_SIZE / 2;
+    return (xRingbufferSend(spp->txBuf, msg, len, wait) == pdTRUE) ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
 void spp_send_response(spp_server_t *spp, const char *msg)
 {
-    if (!spp || !spp->connected || spp->handle == 0) return;
-    esp_spp_write(spp->handle, (int)strlen(msg), (uint8_t *)msg);
+    if (spp_tx_push(spp, msg, pdMS_TO_TICKS(SPP_REPLY_WAIT_MS)) == ESP_ERR_TIMEOUT) {
+        ESP_LOGW(TAG, "SPP reply dropped: TX buffer full");
+    }
+}
+
+/* The only place that calls esp_spp_write(): one chunk at a time, each waiting
+ * for its WRITE_EVT (or the CONG_EVT that ends a congestion) before the next.
+ * esp_spp_write() copies the data, so the ring item is returned right away.
+ * Chunks queued while no client is connected are discarded. */
+static void spp_tx_task(void *arg)
+{
+    spp_server_t *spp = (spp_server_t *)arg;
+    while (1) {
+        size_t len = 0;
+        uint8_t *data = xRingbufferReceiveUpTo(spp->txBuf, &len, portMAX_DELAY, SPP_TX_CHUNK);
+        if (!data) continue;
+        uint32_t handle = spp->handle;
+        if (spp->connected && handle != 0) {
+            xSemaphoreTake(spp->txDone, 0);     /* drop a stale completion */
+            if (esp_spp_write(handle, (int)len, data) == ESP_OK
+                && xSemaphoreTake(spp->txDone, pdMS_TO_TICKS(SPP_TX_CONFIRM_MS)) != pdTRUE) {
+                ESP_LOGW(TAG, "SPP write not confirmed in %d ms", SPP_TX_CONFIRM_MS);
+            }
+        }
+        vRingbufferReturnItem(spp->txBuf, data);
+        spp_log_report_drops(spp);
+    }
 }
 
 /* Zadanie przetwarzajace przychodzace komendy - budzone semaforem z callbacku
@@ -98,13 +133,28 @@ static void spp_callback(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
     case ESP_SPP_SRV_OPEN_EVT:
         spp->handle = param->srv_open.handle;
         spp->connected = true;
+        if (spp->txDone) xSemaphoreGive(spp->txDone);
         ESP_LOGI(TAG, "SPP client connected (handle %lu)", spp->handle);
         break;
 
     case ESP_SPP_CLOSE_EVT:
         spp->connected = false;
         spp->handle = 0;
+        /* The next client (often the EQ app) must not get a log stream. */
+        spp->logMirror = false;
+        if (spp->txDone) xSemaphoreGive(spp->txDone);
         ESP_LOGI(TAG, "SPP client disconnected");
+        break;
+
+    case ESP_SPP_WRITE_EVT:
+        /* A congested write is followed by CONG_EVT(cong=false) instead. */
+        if (!param->write.cong || param->write.status != ESP_SPP_SUCCESS) {
+            xSemaphoreGive(spp->txDone);
+        }
+        break;
+
+    case ESP_SPP_CONG_EVT:
+        if (!param->cong.cong) xSemaphoreGive(spp->txDone);
         break;
 
     case ESP_SPP_DATA_IND_EVT:
@@ -148,10 +198,10 @@ spp_server_t *spp_server_create(eq_processor_t *eq, ibus_t *ibus, cdc_t *cdc, te
     spp->uiModeChanged = uiModeChanged;
     spp->dataReady = xSemaphoreCreateBinary();
     spp->bufMutex = xSemaphoreCreateMutex();
-    if (!spp->dataReady || !spp->bufMutex) {
-        if (spp->dataReady) vSemaphoreDelete(spp->dataReady);
-        if (spp->bufMutex) vSemaphoreDelete(spp->bufMutex);
-        free(spp);
+    spp->txDone = xSemaphoreCreateBinary();
+    spp->txBuf = xRingbufferCreate(SPP_TX_BUF_SIZE, RINGBUF_TYPE_BYTEBUF);
+    if (!spp->dataReady || !spp->bufMutex || !spp->txDone || !spp->txBuf) {
+        spp_server_destroy(spp);
         return NULL;
     }
     return spp;
@@ -163,12 +213,21 @@ void spp_server_destroy(spp_server_t *spp)
     if (s_instance == spp) s_instance = NULL;
     if (spp->dataReady) vSemaphoreDelete(spp->dataReady);
     if (spp->bufMutex) vSemaphoreDelete(spp->bufMutex);
+    if (spp->txDone) vSemaphoreDelete(spp->txDone);
+    if (spp->txBuf) vRingbufferDelete(spp->txBuf);
     free(spp);
 }
 
 void spp_server_set_eq_state(spp_server_t *spp, eq_state_t *eqState)
 {
     if (spp) spp->eqState = eqState;
+}
+
+void spp_server_set_debug_handler(spp_server_t *spp, spp_debug_handler_t handler, void *ctx)
+{
+    if (!spp) return;
+    spp->debugCtx = ctx;
+    spp->debugHandler = handler;
 }
 
 esp_err_t spp_server_init(spp_server_t *spp)
@@ -192,6 +251,12 @@ esp_err_t spp_server_init(spp_server_t *spp)
 
     /* Below ibus_task so bulk SPP parsing never delays radio polls. */
     xTaskCreate(spp_cmd_task, "spp_cmd", 4096, spp, 4, NULL);
+    /* Lowest of the three: mirrored logs must never compete with I-BUS work. */
+    if (xTaskCreate(spp_tx_task, "spp_tx", 3072, spp, 3, &spp->txTask) != pdPASS) {
+        ESP_LOGE(TAG, "spp_tx task create failed");
+        return ESP_ERR_NO_MEM;
+    }
+    spp_log_install(spp);
     ESP_LOGI(TAG, "SPP server initialized");
     return ESP_OK;
 }
@@ -203,7 +268,5 @@ bool spp_server_is_connected(const spp_server_t *spp)
 
 esp_err_t spp_server_send(spp_server_t *spp, const char *msg)
 {
-    if (!spp || !spp->connected || !msg) return ESP_ERR_INVALID_STATE;
-    esp_err_t ret = esp_spp_write(spp->handle, (int)strlen(msg), (uint8_t *)msg);
-    return ret;
+    return spp_tx_push(spp, msg, pdMS_TO_TICKS(SPP_REPLY_WAIT_MS));
 }

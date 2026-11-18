@@ -12,6 +12,7 @@ SRCS
     "bt/hfp_client.c"
     "bt/spp_server.c"
     "bt/spp_commands.c"
+    "bt/spp_log.c"
     "audio/audio_output.c"
     "audio/eq_processor.c"
     "audio/eq_state.c"

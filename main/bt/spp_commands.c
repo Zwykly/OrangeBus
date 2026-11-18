@@ -239,13 +239,86 @@ static void handle_ibus_cmd(spp_server_t *spp, const char *cmd)
     }
 }
 
-/* Punkt wejsciowy parsera komend - rozdziela linie EQ i IBUS */
+/* Maps E/W/I/D/V/N (or the full level name) to an esp_log level. */
+static bool parse_log_level(const char *s, esp_log_level_t *out)
+{
+    switch (s[0]) {
+    case 'N': case 'n': *out = ESP_LOG_NONE; return true;
+    case 'E': case 'e': *out = ESP_LOG_ERROR; return true;
+    case 'W': case 'w': *out = ESP_LOG_WARN; return true;
+    case 'I': case 'i': *out = ESP_LOG_INFO; return true;
+    case 'D': case 'd': *out = ESP_LOG_DEBUG; return true;
+    case 'V': case 'v': *out = ESP_LOG_VERBOSE; return true;
+    default: return false;
+    }
+}
+
+/* Log mirror commands (runtime only, off again after a disconnect):
+ *   LOG:ON / LOG:OFF            copy every ESP_LOGx line to this SPP client
+ *   LOG:LEVEL:<lvl>             esp_log_level_set("*") - N/E/W/I/D/V
+ *   LOG:LEVEL:<tag>:<lvl>       level of one tag (e.g. LOG:LEVEL:IBUS:W)
+ *   LOG?                        "LOG=ON,DROPPED=<n>"
+ * The level also applies to the UART console. Levels above
+ * CONFIG_LOG_MAXIMUM_LEVEL (INFO in this build) are compiled out. */
+static void handle_log_cmd(spp_server_t *spp, const char *cmd)
+{
+    if (strcmp(cmd, "LOG:ON") == 0) {
+        spp->logMirror = true;
+        spp_send_response(spp, "OK:LOG_ON\r\n");
+        ESP_LOGI(TAG, "Log mirror to SPP enabled");
+    } else if (strcmp(cmd, "LOG:OFF") == 0) {
+        spp->logMirror = false;
+        spp_send_response(spp, "OK:LOG_OFF\r\n");
+    } else if (strncmp(cmd, "LOG:LEVEL:", 10) == 0) {
+        const char *arg = cmd + 10;
+        const char *sep = strrchr(arg, ':');
+        char tag[24] = "*";
+        const char *lvlStr = arg;
+        if (sep) {
+            size_t tagLen = (size_t)(sep - arg);
+            if (tagLen == 0 || tagLen >= sizeof(tag)) {
+                spp_send_response(spp, "ERR:FORMAT\r\n");
+                return;
+            }
+            memcpy(tag, arg, tagLen);
+            tag[tagLen] = '\0';
+            lvlStr = sep + 1;
+        }
+        esp_log_level_t level;
+        if (!parse_log_level(lvlStr, &level)) {
+            spp_send_response(spp, "ERR:LEVEL\r\n");
+            return;
+        }
+        esp_log_level_set(tag, level);
+        char resp[48];
+        snprintf(resp, sizeof(resp), "OK:LEVEL:%s:%c\r\n", tag, "NEWIDV"[level]);
+        spp_send_response(spp, resp);
+    } else if (strcmp(cmd, "LOG?") == 0) {
+        char resp[48];
+        snprintf(resp, sizeof(resp), "LOG=%s,DROPPED=%lu\r\n",
+                 spp->logMirror ? "ON" : "OFF",
+                 (unsigned long)__atomic_load_n(&spp->logDropped, __ATOMIC_RELAXED));
+        spp_send_response(spp, resp);
+    } else {
+        spp_send_response(spp, "ERR:UNKNOWN_LOG\r\n");
+    }
+}
+
+/* Punkt wejsciowy parsera komend - rozdziela linie EQ, IBUS, LOG i DEBUG */
 void spp_process_line(spp_server_t *spp, const char *line)
 {
     if (strncmp(line, "EQ", 2) == 0) {
         handle_eq_cmd(spp, line);
     } else if (strncmp(line, "IBUS", 4) == 0) {
         handle_ibus_cmd(spp, line);
+    } else if (strncmp(line, "LOG", 3) == 0) {
+        handle_log_cmd(spp, line);
+    } else if (strncmp(line, "DEBUG:", 6) == 0 || strcmp(line, "DEBUG?") == 0) {
+        if (spp->debugHandler) {
+            spp->debugHandler(spp->debugCtx, line[5] == '?' ? "HELP" : line + 6);
+        } else {
+            spp_send_response(spp, "ERR:DEBUG_UNAVAILABLE\r\n");
+        }
     } else {
         spp_send_response(spp, "ERR:UNKNOWN\r\n");
     }

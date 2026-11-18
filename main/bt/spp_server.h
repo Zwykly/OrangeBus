@@ -15,6 +15,12 @@ void spp_server_set_eq_state(spp_server_t *spp, eq_state_t *eqState);
 
 esp_err_t spp_server_init(spp_server_t *spp);
 bool spp_server_is_connected(const spp_server_t *spp);
+/* Queues text for the client. Safe from any task (not from an ISR). */
 esp_err_t spp_server_send(spp_server_t *spp, const char *msg);
+
+/* Receives every "DEBUG:..." line with the "DEBUG:" prefix stripped. Called on
+ * the SPP command task: the handler must not block for long. */
+typedef void (*spp_debug_handler_t)(void *ctx, const char *cmd);
+void spp_server_set_debug_handler(spp_server_t *spp, spp_debug_handler_t handler, void *ctx);
 
 #endif
