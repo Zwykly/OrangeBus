@@ -46,6 +46,7 @@ typedef struct {
     orangebus_hfp_state_t lastHfpState;
     char lastTitle[81];
     char lastArtist[81];
+    char lastCallerId[TEL_CALLER_ID_MAX];
     volatile bool uiModeChanged;
     bool mflVoiceHeld;   /* R/T button was held: suppress the release action */
 } ibus_ctx_t;
@@ -369,17 +370,24 @@ static void ibus_task(void *arg)
             orangebus_hfp_state_t hfpState = hfp_client_get_state(ic->hfp);
             if (hfpState != ic->lastHfpState) {
                 ic->lastHfpState = hfpState;
-                if (hfpState == ORANGEBUS_HFP_CONNECTED) {
-                    tel_set_connected(ic->tel, true);
-                } else if (hfpState == ORANGEBUS_HFP_IDLE) {
-                    tel_set_connected(ic->tel, false);
-                    tel_set_call_active(ic->tel, false);
-                } else if (hfpState == ORANGEBUS_HFP_INCOMING) {
-                    tel_set_call_incoming(ic->tel, true);
-                    const char *callerId = hfp_client_get_caller_id(ic->hfp);
-                    if (callerId && callerId[0]) tel_set_caller_id(ic->tel, callerId);
-                } else if (hfpState == ORANGEBUS_HFP_ACTIVE || hfpState == ORANGEBUS_HFP_AUDIO_OPEN) {
-                    tel_set_call_active(ic->tel, true);
+                /* Mirror the whole state each time, so leaving a call (ended,
+                 * rejected or missed) clears the TEL flags as well. Active
+                 * first: clearing "incoming" while a call is active is silent. */
+                tel_set_connected(ic->tel, hfpState != ORANGEBUS_HFP_IDLE);
+                tel_set_call_active(ic->tel, hfpState == ORANGEBUS_HFP_ACTIVE
+                                             || hfpState == ORANGEBUS_HFP_AUDIO_OPEN);
+                tel_set_call_incoming(ic->tel, hfpState == ORANGEBUS_HFP_INCOMING);
+                if (hfpState != ORANGEBUS_HFP_INCOMING && hfpState != ORANGEBUS_HFP_ACTIVE) {
+                    ic->lastCallerId[0] = '\0';
+                }
+            }
+            /* +CLIP usually arrives after the ring, so keep checking. */
+            if (hfpState == ORANGEBUS_HFP_INCOMING || hfpState == ORANGEBUS_HFP_ACTIVE) {
+                const char *callerId = hfp_client_get_caller_id(ic->hfp);
+                if (callerId[0] && strcmp(callerId, ic->lastCallerId) != 0) {
+                    strncpy(ic->lastCallerId, callerId, sizeof(ic->lastCallerId) - 1);
+                    ic->lastCallerId[sizeof(ic->lastCallerId) - 1] = '\0';
+                    tel_set_caller_id(ic->tel, ic->lastCallerId);
                 }
             }
         }
@@ -476,6 +484,10 @@ void app_run(void)
     comfort_init(comfort);
 
     ibus_ctx_t *ic = calloc(1, sizeof(ibus_ctx_t));
+    if (!ic) {
+        ESP_LOGE(TAG, "Context alloc failed (low heap), aborting init");
+        return;
+    }
     s_ibus_ctx = ic;
     ic->ibus = ibus;
     ic->config = ibusConfig;

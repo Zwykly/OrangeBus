@@ -23,9 +23,13 @@ struct tel_t {
     uint32_t lastLEDTime;
 };
 
-/* Wysyła aktualny status telefonu na magistralę IBus */
+/* Wysyła aktualny status telefonu na magistralę IBus.
+ * All tel_send_* stay silent with the ignition off: a frame on a sleeping bus
+ * wakes the car's modules (phone connecting while walking up to the car).
+ * tel_on_ignition() sends the current state once the displays are awake. */
 static void tel_send_status(tel_t *tel)
 {
+    if (!tel->ignitionOn) return;
     uint8_t status;
     if (tel->callActive) {
         status = ORANGEBUS_IBUS_TEL_STATUS_POWER_CALL;
@@ -41,6 +45,7 @@ static void tel_send_status(tel_t *tel)
 /* Wysyła stan diody LED w zależności od połączenia i rozmowy */
 static void tel_send_led(tel_t *tel)
 {
+    if (!tel->ignitionOn) return;
     uint8_t led;
     if (tel->callActive) {
         led = ORANGEBUS_IBUS_TEL_LED_GREEN_ON;
@@ -58,7 +63,7 @@ static void tel_send_led(tel_t *tel)
 /* Wysyła identyfikator dzwoniącego na wyświetlacz radia */
 static void tel_send_caller_id(tel_t *tel)
 {
-    if (strlen(tel->callerId) == 0) return;
+    if (!tel->ignitionOn || strlen(tel->callerId) == 0) return;
     if (tel->callActive) {
         ibus_send_tel_title_text(tel->ibus, ORANGEBUS_IBUS_TEL_TITLE_ON_CALL,
             tel->callerId, ORANGEBUS_IBUS_TEL_TITLE_OPT_SET);
@@ -97,7 +102,7 @@ esp_err_t tel_init(tel_t *tel)
 /* Ustawia stan połączenia z telefonem i aktualizuje wskaźniki */
 void tel_set_connected(tel_t *tel, bool connected)
 {
-    if (!tel) return;
+    if (!tel || tel->connected == connected) return;
     tel->connected = connected;
     tel_send_led(tel);
     tel_send_status(tel);
@@ -127,8 +132,14 @@ void tel_set_call_active(tel_t *tel, bool active)
 void tel_set_call_incoming(tel_t *tel, bool incoming)
 {
     if (!tel) return;
+    bool wasIncoming = tel->callIncoming;
     tel->callIncoming = incoming;
     if (incoming) {
+        tel_send_status(tel);
+        tel_send_led(tel);
+    } else if (wasIncoming && !tel->callActive) {
+        /* Rejected or missed: drop the caller and stop the green blink. */
+        memset(tel->callerId, 0, sizeof(tel->callerId));
         tel_send_status(tel);
         tel_send_led(tel);
     }
@@ -154,6 +165,7 @@ void tel_on_ignition(tel_t *tel, bool ignitionOn)
         /* Displays just woke up: show the current phone state right away. */
         tel_send_led(tel);
         tel_send_status(tel);
+        tel_send_caller_id(tel);
     }
 }
 
