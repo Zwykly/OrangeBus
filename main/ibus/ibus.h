@@ -6,6 +6,22 @@
 #include "esp_err.h"
 #include "orangebus.h"
 
+/* RX health counters since boot (like BlueBus ERR_LEN/ERR_CHK/ERR_TMO and
+ * UARTReportErrors). They tell "nothing reaches the RX pin" apart from
+ * "bytes arrive but are garbled". */
+typedef struct {
+    uint32_t bytes;        /* raw bytes read from the UART */
+    uint32_t frames;       /* valid frames from other modules */
+    uint32_t echoes;       /* our own frames looped back by the transceiver */
+    uint32_t badLen;       /* resync: impossible length byte */
+    uint32_t badCrc;       /* resync: checksum mismatch */
+    uint32_t timeouts;     /* partial frame dropped after an inter-byte gap */
+    uint32_t parityErrs;   /* UART parity errors (8E1) */
+    uint32_t framingErrs;  /* UART framing errors (bad stop bit) */
+    uint32_t breaks;       /* line held low for longer than a byte */
+    uint32_t overflows;    /* RX FIFO / ring buffer overflow */
+} ibus_rx_stats_t;
+
 ibus_t *ibus_create(ibus_config_t *config);
 void ibus_destroy(ibus_t *ibus);
 esp_err_t ibus_init(ibus_t *ibus);
@@ -33,6 +49,12 @@ void ibus_send_dsp_config(ibus_t *ibus, uint8_t mode);
 /* Debug: dispatch a fake frame from another module. ibus_task only. */
 void ibus_inject_packet(ibus_t *ibus, uint8_t src, uint8_t dst, uint8_t cmd, const uint8_t *data, uint8_t dataLen);
 uint32_t ibus_get_last_rx_ms(const ibus_t *ibus);
+/* Tick time (ms) of the last raw byte on RX, echoes included (0 = never). */
+uint32_t ibus_get_last_rx_byte_ms(const ibus_t *ibus);
+/* Copies the RX counters. False when the UART is not installed. */
+bool ibus_get_rx_stats(const ibus_t *ibus, ibus_rx_stats_t *out);
+/* Current level of the RX pin (1 = idle/recessive, 0 = dominant/stuck low). */
+int ibus_get_rx_pin_level(void);
 bool ibus_is_debug_mode(const ibus_t *ibus);
 void ibus_set_debug_mode(ibus_t *ibus, bool enabled);
 uint8_t ibus_crc(const uint8_t *buf, uint8_t len);

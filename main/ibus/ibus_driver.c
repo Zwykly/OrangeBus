@@ -5,6 +5,7 @@
 #include "esp_log.h"
 #include "driver/uart.h"
 #include "driver/gpio.h"
+#include "soc/uart_reg.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "ibus_config.h"
@@ -20,6 +21,8 @@
 /* A gap longer than this between two bytes means the previous frame was
  * cut short - start assembling a new one. */
 #define IBUS_RX_INTER_BYTE_TIMEOUT_MS 50
+/* Minimum spacing of the "RX errors" warning. */
+#define IBUS_RX_REPORT_MS 10000
 
 static bool ibus_len_field_valid(uint8_t pktLen)
 {
@@ -191,6 +194,9 @@ esp_err_t ibus_init(ibus_t *ibus)
     }
 
     gpio_pullup_en((gpio_num_t)ORANGEBUS_IBUS_RX);
+    /* IDF enables parity and break detection by default but not framing
+     * errors; count those too (bad level/inversion shows up here first). */
+    uart_enable_intr_mask(ORANGEBUS_IBUS_UART_NUM, UART_FRM_ERR_INT_ENA_M);
 
     ibus->uart_installed = true;
     ibus->debugMode = false;
@@ -210,6 +216,7 @@ void ibus_register_callback(ibus_t *ibus, orangebus_ibus_event_t event, orangebu
  * frames may have been dropped too, so stop waiting for them. */
 static void ibus_rx_overflow(ibus_t *ibus)
 {
+    ibus->rxStats.overflows++;
     ibus->rxLen = 0;
     uart_flush_input(ORANGEBUS_IBUS_UART_NUM);
     xQueueReset(ibus->uartQueue);
@@ -234,7 +241,13 @@ static bool ibus_drain_events(ibus_t *ibus)
             ibus_rx_overflow(ibus);
             break;
         case UART_PARITY_ERR:
+            ibus->rxStats.parityErrs++;
+            break;
         case UART_FRAME_ERR:
+            ibus->rxStats.framingErrs++;
+            break;
+        case UART_BREAK:
+            ibus->rxStats.breaks++;
             break;
         default:
             break;
@@ -259,6 +272,12 @@ bool ibus_wait_for_data(ibus_t *ibus, uint32_t timeout_ms)
     bool dataSeen = (evt.type == UART_DATA);
     if (evt.type == UART_FIFO_OVF || evt.type == UART_BUFFER_FULL) {
         ibus_rx_overflow(ibus);
+    } else if (evt.type == UART_PARITY_ERR) {
+        ibus->rxStats.parityErrs++;
+    } else if (evt.type == UART_FRAME_ERR) {
+        ibus->rxStats.framingErrs++;
+    } else if (evt.type == UART_BREAK) {
+        ibus->rxStats.breaks++;
     }
     if (!dataSeen) dataSeen = ibus_drain_events(ibus);
     return dataSeen;
@@ -280,7 +299,11 @@ static void ibus_rx_consume(ibus_t *ibus, uint8_t count)
 static void ibus_rx_handle_frame(ibus_t *ibus, uint8_t frameLen, uint32_t now)
 {
     /* Echo filter: the transceiver loops our own TX back on RX. */
-    if (ibus_tx_match_echo(ibus, ibus->rxBuf, frameLen)) return;
+    if (ibus_tx_match_echo(ibus, ibus->rxBuf, frameLen)) {
+        ibus->rxStats.echoes++;
+        return;
+    }
+    ibus->rxStats.frames++;
     /* Only other modules' frames count as bus activity: our own announce or
      * replies must never keep the board powered. */
     ibus->lastRxFrameMs = now;
@@ -303,6 +326,7 @@ static void ibus_rx_parse_buffer(ibus_t *ibus, uint32_t now)
     while (ibus->rxLen >= 2) {
         uint8_t lenField = ibus->rxBuf[ORANGEBUS_IBUS_PKT_LEN];
         if (!ibus_len_field_valid(lenField)) {
+            ibus->rxStats.badLen++;
             ibus_resync_shift(ibus);
             continue;
         }
@@ -314,9 +338,37 @@ static void ibus_rx_parse_buffer(ibus_t *ibus, uint32_t now)
             ibus_rx_handle_frame(ibus, frameLen, now);
             ibus_rx_consume(ibus, frameLen);
         } else {
+            ibus->rxStats.badCrc++;
             ibus_resync_shift(ibus);
         }
     }
+}
+
+/* Logs new RX errors at most every IBUS_RX_REPORT_MS, like BlueBus
+ * UARTReportErrors + ERR_LEN/ERR_CHK/ERR_TMO. Silent while the line is clean. */
+static void ibus_rx_report_errors(ibus_t *ibus, uint32_t now)
+{
+    if ((now - ibus->rxStatsLogMs) < IBUS_RX_REPORT_MS) return;
+    const ibus_rx_stats_t *c = &ibus->rxStats;
+    ibus_rx_stats_t *l = &ibus->rxStatsLogged;
+    uint32_t parity = c->parityErrs - l->parityErrs;
+    uint32_t framing = c->framingErrs - l->framingErrs;
+    uint32_t breaks = c->breaks - l->breaks;
+    uint32_t badLen = c->badLen - l->badLen;
+    uint32_t badCrc = c->badCrc - l->badCrc;
+    uint32_t timeouts = c->timeouts - l->timeouts;
+    uint32_t overflows = c->overflows - l->overflows;
+    if (parity || framing || breaks || badLen || badCrc || timeouts || overflows) {
+        ESP_LOGW(TAG, "RX errors in last %lus: parity=%lu framing=%lu break=%lu badLen=%lu "
+                 "badCrc=%lu timeout=%lu overflow=%lu (bytes=%lu frames=%lu echoes=%lu)",
+                 (unsigned long)((now - ibus->rxStatsLogMs) / 1000),
+                 (unsigned long)parity, (unsigned long)framing, (unsigned long)breaks,
+                 (unsigned long)badLen, (unsigned long)badCrc, (unsigned long)timeouts,
+                 (unsigned long)overflows, (unsigned long)(c->bytes - l->bytes),
+                 (unsigned long)(c->frames - l->frames), (unsigned long)(c->echoes - l->echoes));
+    }
+    *l = *c;
+    ibus->rxStatsLogMs = now;
 }
 
 /* Reads everything the UART has buffered (without blocking - ibus_wait_for_data
@@ -332,9 +384,11 @@ void ibus_process(ibus_t *ibus)
     int readLen;
     while ((readLen = uart_read_bytes(ORANGEBUS_IBUS_UART_NUM, chunk, sizeof(chunk), 0)) > 0) {
         uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
+        ibus->rxStats.bytes += (uint32_t)readLen;
         /* Long silence since the last byte: whatever is buffered is a broken
          * frame, start over with this chunk. */
         if (ibus->rxLen > 0 && (now - ibus->rxLastByte) > IBUS_RX_INTER_BYTE_TIMEOUT_MS) {
+            ibus->rxStats.timeouts++;
             ibus->rxLen = 0;
         }
         ibus->rxLastByte = now;
@@ -347,6 +401,7 @@ void ibus_process(ibus_t *ibus)
         }
     }
     ibus_tx_check_echoes(ibus, drainStartMs);
+    ibus_rx_report_errors(ibus, drainStartMs);
 }
 
 /* Debug hook: runs a frame through the same dispatcher as real RX, as if
@@ -372,6 +427,23 @@ void ibus_inject_packet(ibus_t *ibus, uint8_t src, uint8_t dst, uint8_t cmd, con
 uint32_t ibus_get_last_rx_ms(const ibus_t *ibus)
 {
     return ibus ? ibus->lastRxFrameMs : 0;
+}
+
+uint32_t ibus_get_last_rx_byte_ms(const ibus_t *ibus)
+{
+    return ibus ? ibus->rxLastByte : 0;
+}
+
+bool ibus_get_rx_stats(const ibus_t *ibus, ibus_rx_stats_t *out)
+{
+    if (!ibus || !out) return false;
+    *out = ibus->rxStats;
+    return ibus->uart_installed;
+}
+
+int ibus_get_rx_pin_level(void)
+{
+    return gpio_get_level((gpio_num_t)ORANGEBUS_IBUS_RX);
 }
 
 bool ibus_is_debug_mode(const ibus_t *ibus)

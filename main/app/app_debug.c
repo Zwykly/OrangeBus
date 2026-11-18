@@ -160,6 +160,28 @@ static void cmd_reboot(ibus_ctx_t *ic, const char *arg)
     esp_restart();
 }
 
+/* RX health: separates "nothing reaches GPIO16" (BYTES=0, RX_PIN=1) from
+ * "bytes arrive garbled" (PARITY/FRAMING/BAD_CRC rising) and "line stuck low"
+ * (RX_PIN=0, BREAKS rising). ECHOES=0 while we transmit = RXD not connected. */
+static void cmd_ibus_stats(ibus_ctx_t *ic, const char *arg)
+{
+    ibus_rx_stats_t st;
+    bool uartOk = ibus_get_rx_stats(ic->ibus, &st);
+    uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    uint32_t lastByte = ibus_get_last_rx_byte_ms(ic->ibus);
+    char ago[16];
+    if (lastByte == 0) snprintf(ago, sizeof(ago), "NEVER");
+    else snprintf(ago, sizeof(ago), "%lus", (unsigned long)((now - lastByte) / 1000));
+    reply(ic, "IBUS_RX:UART=%s,RX_PIN=%d,BYTES=%lu,FRAMES=%lu,ECHOES=%lu,BAD_LEN=%lu,BAD_CRC=%lu,"
+              "TIMEOUTS=%lu,PARITY=%lu,FRAMING=%lu,BREAKS=%lu,OVF=%lu,LAST_BYTE=%s,BUS_IDLE=%lus",
+          uartOk ? "OK" : "DOWN", ibus_get_rx_pin_level(),
+          (unsigned long)st.bytes, (unsigned long)st.frames, (unsigned long)st.echoes,
+          (unsigned long)st.badLen, (unsigned long)st.badCrc, (unsigned long)st.timeouts,
+          (unsigned long)st.parityErrs, (unsigned long)st.framingErrs, (unsigned long)st.breaks,
+          (unsigned long)st.overflows, ago,
+          (unsigned long)((now - ibus_get_last_rx_ms(ic->ibus)) / 1000));
+}
+
 /* ---------- I-BUS: real frames on the bus ---------- */
 
 static void cmd_register_cd(ibus_ctx_t *ic, const char *arg)
@@ -422,6 +444,7 @@ static const debug_cmd_t s_cmds[] = {
     { "STATUS?",     cmd_status },
     { "META?",       cmd_meta },
     { "REBOOT",      cmd_reboot },
+    { "IBUS:STATS?", cmd_ibus_stats },
     { "REGISTER_CD", cmd_register_cd },
     { "IGN_REQUEST", cmd_ign_request },
     { "INJECT:",     cmd_inject },
@@ -442,7 +465,7 @@ static const debug_cmd_t s_cmds[] = {
 
 static const char *const s_help[] = {
     "DEBUG commands (prefix every line with DEBUG:):",
-    " SYS? STATUS? META? REBOOT HELP",
+    " SYS? STATUS? META? REBOOT HELP  IBUS:STATS? - RX counters + RX pin",
     " REGISTER_CD IGN_REQUEST          - real frames on the I-BUS",
     " IGN:ON|ACC|OFF  KEY:LOCK|UNLOCK  - simulated, not sent",
     " CDC:PING|STATUS|PLAY|PAUSE|STOP|NEXT|PREV - simulated radio",
