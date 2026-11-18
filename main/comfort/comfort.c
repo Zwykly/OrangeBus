@@ -149,7 +149,7 @@ void comfort_on_ignition(comfort_t *c, bool on)
 void comfort_on_door_lock(comfort_t *c, bool locked)
 {
     if (!c) return;
-    if (!is_locks_enabled(c) && !is_blink_enabled(c)) return;
+    if (!is_locks_enabled(c) && !is_blink_enabled(c) && !is_mirrors_enabled(c)) return;
 
     bool wasLocked = c->lastLockState;
     c->lastLockState = locked;
@@ -163,6 +163,9 @@ void comfort_on_door_lock(comfort_t *c, bool locked)
         if (is_locks_enabled(c) && c->gmVariant != ORANGEBUS_COMFORT_GM_UNKNOWN) {
             c->pendingLock = true;
             c->lockDueTime = xTaskGetTickCount() * portTICK_PERIOD_MS + BLINK_ON_MS;
+        }
+        if (is_mirrors_enabled(c)) {
+            send_mirror_fold(c, true);
         }
     } else if (!locked && wasLocked) {
         /* Cancel any still-pending lock pulse so it cannot re-lock after this. */
