@@ -223,6 +223,11 @@ void spp_server_set_eq_state(spp_server_t *spp, eq_state_t *eqState)
     if (spp) spp->eqState = eqState;
 }
 
+void spp_server_set_hfp(spp_server_t *spp, hfp_client_t *hfp)
+{
+    if (spp) spp->hfp = hfp;
+}
+
 void spp_server_set_debug_handler(spp_server_t *spp, spp_debug_handler_t handler, void *ctx)
 {
     if (!spp) return;

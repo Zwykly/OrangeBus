@@ -25,6 +25,7 @@ struct spp_server_t {
     volatile uint32_t handle;
     eq_processor_t *eq;
     eq_state_t *eqState;            /* set via spp_server_set_eq_state() */
+    hfp_client_t *hfp;              /* set via spp_server_set_hfp() */
     ibus_t *ibus;
     cdc_t *cdc;
     tel_t *tel;

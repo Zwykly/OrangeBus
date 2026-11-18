@@ -27,6 +27,14 @@ void hfp_client_disconnect(hfp_client_t *hf);
 /* Pages the given phone for HFP. */
 void hfp_client_connect(hfp_client_t *hf, const uint8_t bda[6]);
 
+/* Media-only mode switch. Disabled = the hands-free profile is removed, so the
+ * phone keeps calls and the voice assistant on its own mic and speaker (the
+ * assistant's replies still come over A2DP). Call before
+ * hfp_client_register_callbacks to apply the saved setting at boot; at runtime
+ * it drops a connected phone's HFP link or brings the profile back. */
+void hfp_client_set_enabled(hfp_client_t *hf, bool enabled);
+bool hfp_client_is_enabled(const hfp_client_t *hf);
+
 esp_err_t hfp_client_register_callbacks(hfp_client_t *hf);
 
 #endif

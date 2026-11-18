@@ -13,6 +13,9 @@ void spp_server_destroy(spp_server_t *spp);
 /* Optional: enables EQ:STATE?/LIST?/NAME/DEL and preset-name tracking. */
 void spp_server_set_eq_state(spp_server_t *spp, eq_state_t *eqState);
 
+/* Optional: enables IBUS:CONFIG:MEDIA_ONLY (applied to HFP at once). */
+void spp_server_set_hfp(spp_server_t *spp, hfp_client_t *hfp);
+
 esp_err_t spp_server_init(spp_server_t *spp);
 bool spp_server_is_connected(const spp_server_t *spp);
 /* Queues text for the client. Safe from any task (not from an ISR). */

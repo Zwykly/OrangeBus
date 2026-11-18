@@ -123,7 +123,8 @@ static void serial_cmd_task(void *arg)
         case '?':
             ESP_LOGI(TAG, "=== Status ===");
             ESP_LOGI(TAG, " A2DP: %s", a2dp_sink_state_str(a2dp_sink_get_state(cli->a2dp)));
-            ESP_LOGI(TAG, " HFP: %s", hfp_client_state_str(hfp_client_get_state(cli->hfp)));
+            ESP_LOGI(TAG, " HFP: %s%s", hfp_client_state_str(hfp_client_get_state(cli->hfp)),
+                     hfp_client_is_enabled(cli->hfp) ? "" : " (media-only)");
             ESP_LOGI(TAG, " Vol: %d%% %s", audio_output_get_volume(cli->audio),
                      audio_output_is_muted(cli->audio) ? "(MUTED)" : "");
             ESP_LOGI(TAG, " EQ: %s", eq_processor_is_enabled(cli->eq) ? "ON" : "OFF");
@@ -146,7 +147,7 @@ static void serial_cmd_task(void *arg)
             ESP_LOGI(TAG, "       a/r/d answer/reject/redial, v/V voice, e/E EQ");
             ESP_LOGI(TAG, "       i/I ibus debug/status, x CDC bus sniffer");
             ESP_LOGI(TAG, "       u/U UI mode/autoplay, c/C comfort");
-            ESP_LOGI(TAG, "       P power status, z force power-off");
+            ESP_LOGI(TAG, "       M media-only (phone mic), P power status, z force power-off");
             break;
         /* --- EQ (korektor) --- */
         case 'e':
@@ -261,6 +262,15 @@ static void serial_cmd_task(void *arg)
         case 'z':   /* force a power-off attempt now (bypasses the policy) */
             ESP_LOGW(TAG, "Forcing power-off attempt");
             power_manager_request_off(cli->power);
+            break;
+        /* --- Media-only: no HFP, calls/assistant on the phone's mic (persisted) --- */
+        case 'M':
+            if (cli->config) {
+                uint8_t on = ibus_config_get(cli->config, "media_only") ? 0 : 1;
+                ibus_config_set(cli->config, "media_only", on);
+                hfp_client_set_enabled(cli->hfp, !on);
+                ESP_LOGI(TAG, "Media-only mode: %s", on ? "ON" : "OFF");
+            }
             break;
         default:
             break;

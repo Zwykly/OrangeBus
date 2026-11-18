@@ -21,6 +21,8 @@ struct hfp_client_t {
     bool sco_is_msbc;
     bool a2dp_was_playing;
     bool vra_active;
+    bool enabled;                           /* false = media-only mode (profile deinitialised) */
+    bool registered;                        /* hfp_client_register_callbacks has run */
     char caller_id[33];
     audio_output_t *audio;
     avrcp_controller_t *avrcp;
@@ -124,6 +126,10 @@ static void hfp_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param
             hf->slc = true;
             memcpy(hf->peer_bda, param->conn_stat.remote_bda, sizeof(esp_bd_addr_t));
             ESP_LOGI(TAG, "HFP Connected");
+            if (!__atomic_load_n(&hf->enabled, __ATOMIC_ACQUIRE)) {
+                /* Media-only was switched on while this link was coming up. */
+                esp_hf_client_disconnect(hf->peer_bda);
+            }
         } else if (state == ESP_HF_CLIENT_CONNECTION_STATE_DISCONNECTED) {
             hf->slc = false;
             hf->sco_open = false;
@@ -131,6 +137,11 @@ static void hfp_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param
             hf->call_ind = ESP_HF_CALL_STATUS_NO_CALLS;
             hf->setup_ind = ESP_HF_CALL_SETUP_STATUS_IDLE;
             ESP_LOGI(TAG, "HFP Disconnected");
+            if (!__atomic_load_n(&hf->enabled, __ATOMIC_ACQUIRE)) {
+                /* Second half of hfp_client_set_enabled(false): with the
+                 * link gone, remove the profile (and its SDP record). */
+                esp_hf_client_deinit();
+            }
         }
         update_state(hf);
         break;
@@ -186,6 +197,9 @@ static void hfp_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param
         }
         update_state(hf);
         break;
+    case ESP_HF_CLIENT_PROF_STATE_EVT:
+        ESP_LOGI(TAG, "HFP profile state: %d", param->prof_stat.state);
+        break;
     case ESP_HF_CLIENT_BVRA_EVT:
         hf->vra_active = (param->bvra.value == ESP_HF_VR_STATE_ENABLED);
         ESP_LOGI(TAG, "Voice recognition %s", hf->vra_active ? "ENABLED" : "DISABLED");
@@ -203,6 +217,7 @@ hfp_client_t *hfp_client_create(audio_output_t *audio, avrcp_controller_t *avrcp
     hf->audio = audio;
     hf->avrcp = avrcp;
     hf->a2dp = a2dp;
+    hf->enabled = true;
     return hf;
 }
 
@@ -291,7 +306,7 @@ void hfp_client_disconnect(hfp_client_t *hf)
 
 void hfp_client_connect(hfp_client_t *hf, const uint8_t bda[6])
 {
-    if (!hf || !bda || hf->slc) return;
+    if (!hf || !bda || hf->slc || !hfp_client_is_enabled(hf)) return;
     esp_bd_addr_t addr;
     memcpy(addr, bda, sizeof(addr));
     esp_err_t ret = esp_hf_client_connect(addr);
@@ -308,15 +323,45 @@ void hfp_client_toggle_voice_recognition(hfp_client_t *hf)
     }
 }
 
-/* Rejestruje callbacki HFP i inicjalizuje klienta - data callback tylko przy sukcesie init */
+bool hfp_client_is_enabled(const hfp_client_t *hf)
+{
+    return hf ? __atomic_load_n(&hf->enabled, __ATOMIC_ACQUIRE) : false;
+}
+
+/* Turning the profile off has to remove its SDP record too, or the phone keeps
+ * paging us for HFP and routes calls here anyway. esp_hf_client_deinit does
+ * that, but only once the link is down: a connected phone is dropped first and
+ * the deinit follows from the DISCONNECTED event in hfp_client_cb. */
+void hfp_client_set_enabled(hfp_client_t *hf, bool enabled)
+{
+    if (!hf) return;
+    bool was = __atomic_exchange_n(&hf->enabled, enabled, __ATOMIC_ACQ_REL);
+    if (was == enabled || !hf->registered) return;
+
+    if (enabled) {
+        esp_err_t ret = esp_hf_client_init();
+        ESP_LOGI(TAG, "HFP enabled: %s", esp_err_to_name(ret));
+    } else if (hf->slc) {
+        ESP_LOGI(TAG, "HFP disabled (media-only), dropping the phone's HFP link");
+        esp_hf_client_disconnect(hf->peer_bda);
+    } else {
+        esp_err_t ret = esp_hf_client_deinit();
+        ESP_LOGI(TAG, "HFP disabled (media-only): %s", esp_err_to_name(ret));
+    }
+}
+
+/* Rejestruje callbacki HFP i inicjalizuje klienta (pominiete w trybie media-only).
+ * The data callbacks are kept by Bluedroid across deinit/init. */
 esp_err_t hfp_client_register_callbacks(hfp_client_t *hf)
 {
     if (!hf) return ESP_ERR_INVALID_ARG;
     s_instance = hf;
     esp_hf_client_register_callback(hfp_client_cb);
-    esp_err_t ret = esp_hf_client_init();
-    if (ret == ESP_OK) {
-        esp_hf_client_register_data_callback(hfp_audio_recv_cb, hfp_audio_send_cb);
+    esp_hf_client_register_data_callback(hfp_audio_recv_cb, hfp_audio_send_cb);
+    hf->registered = true;
+    if (!hfp_client_is_enabled(hf)) {
+        ESP_LOGI(TAG, "Media-only mode: HFP not started");
+        return ESP_OK;
     }
-    return ret;
+    return esp_hf_client_init();
 }

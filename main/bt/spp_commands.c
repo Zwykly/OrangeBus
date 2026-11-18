@@ -12,6 +12,7 @@
 #include "ibus_config.h"
 #include "comfort.h"
 #include "avrcp_controller.h"
+#include "hfp_client.h"
 
 #define TAG "SPP"
 
@@ -214,6 +215,20 @@ static void handle_ibus_cmd(spp_server_t *spp, const char *cmd)
             snprintf(resp, sizeof(resp), "OK:META:%d\r\n", val);
             spp_send_response(spp, resp);
         }
+    } else if (strncmp(cmd, "IBUS:CONFIG:MEDIA_ONLY:", 23) == 0) {
+        /* 1 = no hands-free profile: calls and the voice assistant use the
+         * phone's own mic. Saved, and applied to the phone link at once. */
+        const char *arg = cmd + 23;
+        if ((arg[0] != '0' && arg[0] != '1') || arg[1] != '\0') {
+            spp_send_response(spp, "ERR\r\n");
+        } else {
+            uint8_t val = (uint8_t)(arg[0] - '0');
+            ibus_config_set(spp->config, "media_only", val);
+            hfp_client_set_enabled(spp->hfp, !val);
+            char resp[32];
+            snprintf(resp, sizeof(resp), "OK:MEDIA_ONLY:%d\r\n", val);
+            spp_send_response(spp, resp);
+        }
     } else if (strncmp(cmd, "IBUS:SEND:", 10) == 0) {
         uint8_t buf[32];
         uint8_t idx = 0;
@@ -233,9 +248,9 @@ static void handle_ibus_cmd(spp_server_t *spp, const char *cmd)
             spp_send_response(spp, "ERR:FORMAT\r\n");
         }
     } else if (strncmp(cmd, "IBUS?", 5) == 0) {
-        char resp[144];
+        char resp[160];
         snprintf(resp, sizeof(resp),
-            "IBUS:DEBUG=%s,SNIFF=%s,UI=%s,AUTOPLAY=%d,META=%d,BLINK=%d,LOCKS=%d,MIRRORS=%d\r\n",
+            "IBUS:DEBUG=%s,SNIFF=%s,UI=%s,AUTOPLAY=%d,META=%d,BLINK=%d,LOCKS=%d,MIRRORS=%d,MEDIA_ONLY=%d\r\n",
             ibus_is_debug_mode(spp->ibus) ? "ON" : "OFF",
             ibus_config_get(spp->config, "ibus_sniff") >= 2 ? "ALL"
                 : ibus_config_get(spp->config, "ibus_sniff") ? "ON" : "OFF",
@@ -244,7 +259,8 @@ static void handle_ibus_cmd(spp_server_t *spp, const char *cmd)
             ibus_config_get(spp->config, "meta_mode"),
             ibus_config_get(spp->config, "comfort_blink"),
             ibus_config_get(spp->config, "comfort_locks"),
-            ibus_config_get(spp->config, "comfort_mirrors"));
+            ibus_config_get(spp->config, "comfort_mirrors"),
+            ibus_config_get(spp->config, "media_only"));
         spp_send_response(spp, resp);
     } else {
         spp_send_response(spp, "ERR:UNKNOWN_IBUS\r\n");

@@ -212,7 +212,14 @@ static void on_mfl_button(uint8_t *data, uint8_t len)
         ic->mflVoiceHeld = false;
     } else if (button == ORANGEBUS_IBUS_MFL_BTN_VOICE_HOLD) {
         ic->mflVoiceHeld = true;
-        hfp_client_toggle_voice_recognition(ic->hfp);
+        if (hfp_client_is_enabled(ic->hfp)) {
+            hfp_client_toggle_voice_recognition(ic->hfp);
+        } else if (a2dp_sink_get_state(ic->a2dp) >= ORANGEBUS_A2DP_CONNECTED) {
+            /* Media-only: no HFP to start the assistant with. The AVRCP
+             * voice key works on some phones; it then listens on the
+             * phone's own mic. */
+            avrcp_controller_send_passthrough(ic->avrcp, AVRCP_PT_CMD_VOICE_RECOG);
+        }
     } else if (button == ORANGEBUS_IBUS_MFL_BTN_VOICE_REL && !ic->mflVoiceHeld) {
         orangebus_hfp_state_t hfpState = hfp_client_get_state(ic->hfp);
         if (hfpState == ORANGEBUS_HFP_INCOMING) {
@@ -633,6 +640,7 @@ void app_run(void)
 
     hfp_client_t *hfp = hfp_client_create(audio, avrcp, a2dp);
     hfp_client_init(hfp);
+    hfp_client_set_enabled(hfp, !ibus_config_get(ibusConfig, "media_only"));
 
     esp_err_t ret = avrcp_controller_register_callbacks(avrcp);
     ESP_LOGI(TAG, "AVRCP CT init: %s", esp_err_to_name(ret));
@@ -659,6 +667,7 @@ void app_run(void)
 
     spp_server_t *spp = spp_server_create(eq, ibus, cdc, tel, ibusConfig, comfort, avrcp, &ic->uiModeChanged);
     spp_server_set_eq_state(spp, eqState);
+    spp_server_set_hfp(spp, hfp);
     ic->eq = eq;
     ic->spp = spp;
     app_debug_init(ic);
