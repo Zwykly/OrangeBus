@@ -269,12 +269,17 @@ static void on_ignition_status(uint8_t *data, uint8_t len)
     apply_ignition(ic, on);
 }
 
-/* Callback: radio volume step (bit0 = up, high nibble = number of steps). */
+/* Callback: radio -> TEL volume step (bit0 = up, high nibble = steps). The
+ * radio controls the music volume itself; only call audio, which we generate,
+ * follows the knob (BlueBus HandlerIBusTELVolumeChange). */
 static void on_rad_volume(uint8_t *data, uint8_t len)
 {
     ibus_ctx_t *ic = s_ibus_ctx;
     if (len < 1 || !bt_ready(ic)) return;
-    audio_output_adjust_volume(ic->audio, volume_delta(data[0], 2));
+    orangebus_hfp_state_t hfpState = hfp_client_get_state(ic->hfp);
+    if (hfpState == ORANGEBUS_HFP_AUDIO_OPEN || hfpState == ORANGEBUS_HFP_ACTIVE) {
+        audio_output_adjust_volume(ic->audio, volume_delta(data[0], 2));
+    }
 }
 
 /* Callback: status GM (wariant ZKE) - wykrywanie sprzetu dla komfortu */

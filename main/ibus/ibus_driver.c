@@ -86,7 +86,12 @@ static void process_packet(ibus_t *ibus, uint8_t *pkt, uint8_t len)
         if (dataLen > 0) {
             dispatch_event(ibus, ORANGEBUS_IBUS_EVT_CDC_REQUEST, data, dataLen);
         }
-    } else if (src == ORANGEBUS_IBUS_DEV_RAD && cmd == ORANGEBUS_IBUS_CMD_VOL_CTRL) {
+    } else if (src == ORANGEBUS_IBUS_DEV_RAD && dst == ORANGEBUS_IBUS_DEV_TEL
+               && cmd == ORANGEBUS_IBUS_CMD_VOL_CTRL) {
+        /* Only the radio's volume steps for the telephone (it sends them
+         * while it is in phone mode), like BlueBus IBusHandleTELMessage.
+         * Steps to the DSP/amplifier are the radio's own volume: following
+         * them as well attenuated the music twice and could drift it to 0. */
         dispatch_event(ibus, ORANGEBUS_IBUS_EVT_RAD_VOLUME, data, dataLen);
     } else if (src == ORANGEBUS_IBUS_DEV_MFL) {
         if (cmd == ORANGEBUS_IBUS_MFL_CMD_BTN_PRESS) {

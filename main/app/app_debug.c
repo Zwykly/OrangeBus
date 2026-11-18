@@ -269,7 +269,7 @@ static void cmd_rad(ibus_ctx_t *ic, const char *arg)
     if (strcmp(arg, "VOL_UP") == 0) vol = 0x11;
     else if (strcmp(arg, "VOL_DOWN") == 0) vol = 0x10;
     else { reply(ic, "ERR:ARG (VOL_UP|VOL_DOWN)"); return; }
-    inject(ic, ORANGEBUS_IBUS_DEV_RAD, ORANGEBUS_IBUS_DEV_DSP, ORANGEBUS_IBUS_CMD_VOL_CTRL, &vol, 1);
+    inject(ic, ORANGEBUS_IBUS_DEV_RAD, ORANGEBUS_IBUS_DEV_TEL, ORANGEBUS_IBUS_CMD_VOL_CTRL, &vol, 1);
     reply(ic, "OK:RAD:%s VOL=%u", arg, audio_output_get_volume(ic->audio));
 }
 
