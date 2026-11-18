@@ -212,6 +212,11 @@ void comfort_on_lm_status(comfort_t *c, uint8_t *data, uint8_t len)
     ESP_LOGI(TAG, "LM variant: %d", c->lmVariant);
 }
 
+bool comfort_is_busy(const comfort_t *c)
+{
+    return c && (c->pendingLock || c->blinkActive);
+}
+
 orangebus_comfort_gm_variant_t comfort_get_gm_variant(const comfort_t *c)
 {
 	return c ? c->gmVariant : ORANGEBUS_COMFORT_GM_UNKNOWN;

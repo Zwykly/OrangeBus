@@ -20,6 +20,8 @@ static const config_entry_t s_defaults[] = {
 {"comfort_locks",0},
 {"comfort_mirrors",0},
 {"meta_mode", 0},
+{"pwr_gate", 1},      /* 1 = power gating enabled, 0 = never switch off (bench) */
+{"pwr_idle_s", 60},   /* seconds of bus silence (ignition off) before power-off */
 };
 
 #define NUM_DEFAULTS (sizeof(s_defaults) / sizeof(s_defaults[0]))

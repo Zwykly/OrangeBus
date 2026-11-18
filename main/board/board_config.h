@@ -22,4 +22,18 @@
 #define ORANGEBUS_IBUS_TX_BUF_SIZE 128
 #define ORANGEBUS_IBUS_MAX_PKT 64
 
+/* --- Power gating: GPIO27 -> BOB-12009 ch3 -> ATA663254 EN (Click mikroBUS CS) ---
+ * released/high = stay powered. Power-off = EN low while TXD (GPIO17) is low,
+ * see power_manager.c. Both pins must stay below GPIO32 (single W1TC write).
+ * GPIO27 is not a strapping pin and has no default pull: never enable its
+ * internal pull-down, never use gpio_hold_en() or deep sleep on it. */
+#define ORANGEBUS_PWR_HOLD 27
+
+#define ORANGEBUS_PWR_MIN_AWAKE_MS   30000   /* never power off sooner after boot */
+#define ORANGEBUS_PWR_OFF_GRACE_MS    3000   /* still alive after this -> power-off failed */
+#define ORANGEBUS_PWR_RETRY_MS      300000   /* back-off after a failed power-off */
+/* A missed "ignition off" broadcast must not keep the board on forever: after
+ * this much total bus silence the car is asleep whatever we last heard. */
+#define ORANGEBUS_PWR_IGN_STALE_MS  600000
+
 #endif

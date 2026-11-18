@@ -35,6 +35,7 @@ struct ibus_t {
     bool debugMode;
     bool uart_installed;
     bool firstFrameSeen;   /* set on the first valid foreign frame since boot */
+    uint32_t lastRxFrameMs; /* last valid, non-echo frame from another module */
     ibus_config_t *config;
 };
 

@@ -149,6 +149,9 @@ void ibus_destroy(ibus_t *ibus)
 esp_err_t ibus_init(ibus_t *ibus)
 {
     if (!ibus) return ESP_ERR_INVALID_ARG;
+    /* Set before anything can fail: the power manager measures bus silence
+     * from here even when the UART is unavailable. */
+    ibus->lastRxFrameMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
 
     uart_config_t uart_config = {
         .baud_rate = ORANGEBUS_IBUS_BAUD,
@@ -276,9 +279,11 @@ static void ibus_rx_consume(ibus_t *ibus, uint8_t count)
  * echo of our own transmission, otherwise hand it to the dispatcher. */
 static void ibus_rx_handle_frame(ibus_t *ibus, uint8_t frameLen, uint32_t now)
 {
-    (void)now;
     /* Echo filter: the transceiver loops our own TX back on RX. */
     if (ibus_tx_match_echo(ibus, ibus->rxBuf, frameLen)) return;
+    /* Only other modules' frames count as bus activity: our own announce or
+     * replies must never keep the board powered. */
+    ibus->lastRxFrameMs = now;
 
     if (!ibus->firstFrameSeen) {
         /* The bus is alive (the car woke up, or we booted into a running car). */
@@ -341,6 +346,11 @@ void ibus_process(ibus_t *ibus)
         }
     }
     ibus_tx_check_echoes(ibus, drainStartMs);
+}
+
+uint32_t ibus_get_last_rx_ms(const ibus_t *ibus)
+{
+    return ibus ? ibus->lastRxFrameMs : 0;
 }
 
 bool ibus_is_debug_mode(const ibus_t *ibus)
