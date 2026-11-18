@@ -420,6 +420,7 @@ void app_run(void)
     ESP_LOGI(TAG, " e toggle EQ, E show EQ bands");
     ESP_LOGI(TAG, " i ibus debug, I ibus status, u cycle UI mode");
     ESP_LOGI(TAG, " U autoplay, c blink, C locks+mirrors");
+    ESP_LOGI(TAG, " P power status, z force power-off");
 
     bt_manager_init();
 
@@ -532,7 +533,7 @@ void app_run(void)
     ESP_LOGI(TAG, "SPP server init: %s", esp_err_to_name(ret));
 
     cli_t *cli_inst = cli_create(audio, avrcp, a2dp, hfp, eq, ibus, cdc, tel, ibusConfig,
-                                &ic->uiModeChanged);
+                                &ic->uiModeChanged, ic->power);
     cli_start(cli_inst);
 
     /* Time-critical bus task runs above CLI/SPP so radio polls are not

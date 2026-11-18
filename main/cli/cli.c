@@ -9,6 +9,7 @@
 #include "cdc.h"
 #include "tel.h"
 #include "ibus_config.h"
+#include "power_manager.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -28,12 +29,13 @@ struct cli_t {
     tel_t *tel;
     ibus_config_t *config;
     volatile bool *uiModeChanged;   /* tells ibus_task to re-activate the UI */
+    power_manager_t *power;
 };
 
 /* Zadanie czytajace pojedyncze znaki z stdin i wywolujace komendy.
  * Komendy jednoliterowe: +/- glosnosc, m mute, p/s play/pause,
  * n/b next/prev, a/r/d HFP, v/V voice, h status, e/E EQ, i/I IBUS,
- * u/U/c/C konfiguracja UI/autoplay/komfort */
+ * u/U/c/C konfiguracja UI/autoplay/komfort, P/z zasilanie */
 static void serial_cmd_task(void *arg)
 {
     cli_t *cli = (cli_t *)arg;
@@ -140,6 +142,10 @@ static void serial_cmd_task(void *arg)
             if (hfp_client_is_vra_active(cli->hfp)) {
                 ESP_LOGI(TAG, " Voice: ACTIVE");
             }
+            ESP_LOGI(TAG, " Keys: +/- vol, m mute, p/s play/pause, n/b next/prev");
+            ESP_LOGI(TAG, "       a/r/d answer/reject/redial, v/V voice, e/E EQ");
+            ESP_LOGI(TAG, "       i/I ibus debug/status, u/U UI mode/autoplay, c/C comfort");
+            ESP_LOGI(TAG, "       P power status, z force power-off");
             break;
         /* --- EQ (korektor) --- */
         case 'e':
@@ -240,6 +246,14 @@ static void serial_cmd_task(void *arg)
                     locks ? "ON" : "OFF", mirrors ? "ON" : "OFF");
             }
             break;
+        /* --- Zasilanie (power gating) --- */
+        case 'P':
+            power_manager_print_status(cli->power);
+            break;
+        case 'z':   /* force a power-off attempt now (bypasses the policy) */
+            ESP_LOGW(TAG, "Forcing power-off attempt");
+            power_manager_request_off(cli->power);
+            break;
         default:
             break;
         }
@@ -248,7 +262,7 @@ static void serial_cmd_task(void *arg)
 
 /* Konstruktor CLI - wstrzykuje referencje do wszystkich modulow */
 cli_t *cli_create(audio_output_t *audio, avrcp_controller_t *avrcp, a2dp_sink_t *a2dp, hfp_client_t *hfp, eq_processor_t *eq, ibus_t *ibus, cdc_t *cdc, tel_t *tel, ibus_config_t *config,
-                  volatile bool *uiModeChanged)
+                  volatile bool *uiModeChanged, power_manager_t *power)
 {
     cli_t *cli = calloc(1, sizeof(cli_t));
     if (!cli) return NULL;
@@ -262,6 +276,7 @@ cli_t *cli_create(audio_output_t *audio, avrcp_controller_t *avrcp, a2dp_sink_t 
     cli->tel = tel;
     cli->config = config;
     cli->uiModeChanged = uiModeChanged;
+    cli->power = power;
     return cli;
 }
 
