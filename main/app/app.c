@@ -18,6 +18,7 @@
 #include "ui_mid.h"
 #include "ui_bmbt.h"
 #include "comfort.h"
+#include "power_manager.h"
 #include "esp_log.h"
 #include "esp_gap_bt_api.h"
 #include "esp_avrc_api.h"
@@ -42,6 +43,7 @@ typedef struct {
     a2dp_sink_t *a2dp;
     hfp_client_t *hfp;
     audio_output_t *audio;
+    power_manager_t *power;
     orangebus_a2dp_state_t lastA2dpState;
     orangebus_hfp_state_t lastHfpState;
     char lastTitle[81];
@@ -330,6 +332,7 @@ static void ibus_task(void *arg)
             ui_mid_tick(ic->uiMid);
             ui_bmbt_tick(ic->uiBmbt);
             comfort_tick(ic->comfort);
+            power_manager_tick(ic->power);
 
             if (ic->uiModeChanged) {
                 ic->uiModeChanged = false;
@@ -515,6 +518,13 @@ void app_run(void)
     ibus_register_callback(ibus, ORANGEBUS_IBUS_EVT_DOOR_LOCK, on_door_lock);
 
     set_active_ui(ic);
+
+    power_manager_deps_t pmDeps = {
+        .ibus = ibus, .config = ibusConfig, .cdc = cdc, .comfort = comfort,
+        .a2dp = a2dp, .hfp = hfp, .audio = audio,
+    };
+    ic->power = power_manager_create(&pmDeps);
+    power_manager_init(ic->power);
 
     spp_server_t *spp = spp_server_create(eq, ibus, cdc, tel, ibusConfig, comfort, avrcp, &ic->uiModeChanged);
     spp_server_set_eq_state(spp, eqState);
