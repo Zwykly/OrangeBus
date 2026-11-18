@@ -27,7 +27,7 @@ static uint32_t now_ms(void)
 
 /* Registers a frame BEFORE it goes out, so ibus_task can recognise the echo
  * even if it reads it while the sending task is still waiting for TX done. */
-static ibus_tx_rec_t *tx_record_start(ibus_t *ibus, const uint8_t *buf, uint8_t len)
+static ibus_tx_rec_t *tx_record_start(ibus_t *ibus, const uint8_t *buf, uint8_t len, bool isRetry)
 {
     taskENTER_CRITICAL(&ibus->txHistLock);
     ibus_tx_rec_t *rec = &ibus->txHist[ibus->txHistNext];
@@ -36,6 +36,7 @@ static ibus_tx_rec_t *tx_record_start(ibus_t *ibus, const uint8_t *buf, uint8_t 
     rec->len = len;
     rec->doneMs = 0;
     rec->pending = true;
+    rec->isRetry = isRetry;
     taskEXIT_CRITICAL(&ibus->txHistLock);
     return rec;
 }
@@ -72,12 +73,19 @@ void ibus_tx_forget_pending(ibus_t *ibus)
     taskEXIT_CRITICAL(&ibus->txHistLock);
 }
 
+static void send_raw_impl(ibus_t *ibus, const uint8_t *buf, uint8_t len, bool isRetry);
+
 /* RX was fully drained at drainStartMs. A frame that finished sending at least
- * IBUS_ECHO_SETTLE_MS before that and is still pending lost its echo (bus
- * collision, transceiver asleep or missing). */
+ * IBUS_ECHO_SETTLE_MS before that and is still pending lost its echo: a bus
+ * collision (unlike the TH3122, the ATA663254 has no bit-compare, so both
+ * frames are corrupted), or the transceiver is asleep / missing. Resend once;
+ * a second attempt is never retried, so a dead transceiver cannot loop. */
 void ibus_tx_check_echoes(ibus_t *ibus, uint32_t drainStartMs)
 {
-    uint32_t missing = 0;
+    uint8_t resend[IBUS_TX_HISTORY][ORANGEBUS_IBUS_MAX_PKT];
+    uint8_t resendLen[IBUS_TX_HISTORY];
+    int count = 0;
+    uint32_t lost = 0;
     taskENTER_CRITICAL(&ibus->txHistLock);
     for (int i = 0; i < IBUS_TX_HISTORY; i++) {
         ibus_tx_rec_t *rec = &ibus->txHist[i];
@@ -85,17 +93,41 @@ void ibus_tx_check_echoes(ibus_t *ibus, uint32_t drainStartMs)
         int32_t age = (int32_t)(drainStartMs - rec->doneMs);
         if (age < IBUS_ECHO_SETTLE_MS) continue;
         rec->pending = false;
-        if (age < IBUS_ECHO_STALE_MS) missing++;
+        if (age >= IBUS_ECHO_STALE_MS) continue;
+        if (rec->isRetry) {
+            lost++;
+        } else {
+            memcpy(resend[count], rec->buf, rec->len);
+            resendLen[count] = rec->len;
+            count++;
+        }
     }
     taskEXIT_CRITICAL(&ibus->txHistLock);
-    if (missing) {
-        ESP_LOGD(TAG, "%lu sent frame(s) without echo", (unsigned long)missing);
+    if (count == 0 && lost == 0) return;
+
+    /* Rate-limited: on the bench without a transceiver every frame lands here. */
+    static uint32_t lastLogMs = 0;
+    static bool logged = false;
+    uint32_t t = now_ms();
+    if (!logged || (t - lastLogMs) >= 10000) {
+        ESP_LOGW(TAG, "No echo for %d frame(s) (collision?), resending once; %lu lost after retry",
+                 count, (unsigned long)lost);
+        lastLogMs = t;
+        logged = true;
+    }
+    for (int i = 0; i < count; i++) {
+        send_raw_impl(ibus, resend[i], resendLen[i], true);
     }
 }
 
 /* Wysyla surowy bufor: w trybie debug loguje z opisem, w normalnym trybie zapisuje na UART.
  * Serialized by txMutex so ibus_task, spp_cmd_task and CLI cannot interleave. */
 void ibus_send_raw(ibus_t *ibus, const uint8_t *buf, uint8_t len)
+{
+    send_raw_impl(ibus, buf, len, false);
+}
+
+static void send_raw_impl(ibus_t *ibus, const uint8_t *buf, uint8_t len, bool isRetry)
 {
     if (!ibus || !buf || len == 0 || len > ORANGEBUS_IBUS_MAX_PKT) return;
     if (ibus->debugMode) {
@@ -122,7 +154,7 @@ void ibus_send_raw(ibus_t *ibus, const uint8_t *buf, uint8_t len)
         if ((now_ms() - ibus->rxLastByte) >= IBUS_TX_IDLE_MS) break;
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-    ibus_tx_rec_t *rec = tx_record_start(ibus, buf, len);
+    ibus_tx_rec_t *rec = tx_record_start(ibus, buf, len, isRetry);
     uart_write_bytes(ORANGEBUS_IBUS_UART_NUM, buf, len);
     /* 64 bytes at 9600 8E1 take ~73 ms on the wire. */
     uart_wait_tx_done(ORANGEBUS_IBUS_UART_NUM, pdMS_TO_TICKS(100));

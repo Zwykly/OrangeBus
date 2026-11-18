@@ -17,6 +17,7 @@ typedef struct {
     uint8_t buf[ORANGEBUS_IBUS_MAX_PKT];
     uint8_t len;
     bool pending;       /* echo not seen yet */
+    bool isRetry;       /* already the one retransmission: never resent again */
     uint32_t doneMs;    /* TX finished (0 = still being written) */
 } ibus_tx_rec_t;
 
@@ -46,8 +47,8 @@ void ibus_send_raw(ibus_t *ibus, const uint8_t *buf, uint8_t len);
 bool ibus_tx_match_echo(ibus_t *ibus, const uint8_t *frame, uint8_t len);
 /* RX data was lost (FIFO/buffer overflow): echoes can no longer be checked. */
 void ibus_tx_forget_pending(ibus_t *ibus);
-/* Called after RX was drained at drainStartMs: settles records whose echo
- * must have arrived by now. */
+/* Called from ibus_task after RX was drained at drainStartMs: settles records
+ * whose echo must have arrived by now and resends those frames once. */
 void ibus_tx_check_echoes(ibus_t *ibus, uint32_t drainStartMs);
 
 /* Opisowe nazwy urzadzen i komend dla logow debug - implementacja w ibus_debug.c */
