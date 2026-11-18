@@ -20,6 +20,7 @@
 #include "comfort.h"
 #include "power_manager.h"
 #include "esp_log.h"
+#include "esp_task_wdt.h"
 #include "esp_gap_bt_api.h"
 #include "esp_avrc_api.h"
 #include "driver/gpio.h"
@@ -315,7 +316,17 @@ static void ibus_task(void *arg)
     ibus_ctx_t *ic = (ibus_ctx_t *)arg;
     uint32_t lastTick = xTaskGetTickCount() * portTICK_PERIOD_MS;
 
+    /* This task runs the power policy: if it ever hangs with PWR_HOLD released
+     * the board would stay on forever. The task watchdog (panic enabled in
+     * sdkconfig) resets the chip instead. Out of the box it only watches the
+     * idle tasks, so subscribe explicitly. */
+    esp_err_t wdtRet = esp_task_wdt_add(NULL);
+    if (wdtRet != ESP_OK) {
+        ESP_LOGW(TAG, "ibus_task not watched by the task WDT: %s", esp_err_to_name(wdtRet));
+    }
+
     while (1) {
+        if (wdtRet == ESP_OK) esp_task_wdt_reset();
         if (ibus_is_debug_mode(ic->ibus)) {
             vTaskDelay(pdMS_TO_TICKS(100));
         } else {

@@ -11,3 +11,7 @@ CONFIG_BT_HFP_WBS_ENABLE=y
 CONFIG_BTDM_CTRL_BR_EDR_SCO_DATA_PATH_HCI=y
 CONFIG_BTDM_CTRL_MODEM_SLEEP=n
 CONFIG_BT_SPP_ENABLED=y
+
+# A hung task with PWR_HOLD released would keep the board on and drain the
+# battery: reset instead, so the power policy runs again.
+CONFIG_ESP_TASK_WDT_PANIC=y
