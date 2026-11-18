@@ -35,7 +35,8 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
         esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
         break;
     case ESP_BT_GAP_MODE_CHG_EVT:
-        ESP_LOGI(TAG, "Mode change: %d", param->mode_chg.mode);
+        /* Debug level: see bt_manager_init on the sniff/log feedback loop. */
+        ESP_LOGD(TAG, "Mode change: %d", param->mode_chg.mode);
         break;
     default:
         break;
@@ -79,6 +80,13 @@ esp_err_t bt_manager_init(void)
         ESP_LOGE(TAG, "Bluedroid enable failed: %s", esp_err_to_name(ret));
         return ret;
     }
+
+    /* Every sniff/unsniff logs a few BT_HCI warnings and a mode change. With
+     * LOG:ON those lines go out over SPP on the same link, the outgoing data
+     * pulls the link out of sniff, which logs again: ~50 mode changes/s seen
+     * in the car while the phone was idle. Keep these traces off by default
+     * (LOG:LEVEL:BT_HCI:W brings them back). */
+    esp_log_level_set("BT_HCI", ESP_LOG_ERROR);
 
     ESP_LOGI(TAG, "[4/5] Set device name + security...");
     esp_bt_gap_set_device_name("BMW-OrangeBus");

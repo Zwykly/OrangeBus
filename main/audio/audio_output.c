@@ -268,8 +268,21 @@ static void audio_out_task(void *arg)
                      done, atomic_load(&ao->drop_count), frame_len);
         }
         if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "I2S write failed: %s (written=%u/%lu)",
-                     esp_err_to_name(ret), written, frame_len);
+            /* At most one line per second (with the count) so a stalled I2S
+             * cannot flood the log - or, with LOG:ON, the Bluetooth link. */
+            static uint32_t suppressed = 0;
+            static TickType_t lastLog = 0;
+            static bool logged = false;
+            TickType_t nowTicks = xTaskGetTickCount();
+            if (!logged || (nowTicks - lastLog) >= pdMS_TO_TICKS(1000)) {
+                ESP_LOGE(TAG, "I2S write failed: %s (written=%u/%lu, +%lu not logged)",
+                         esp_err_to_name(ret), written, frame_len, (unsigned long)suppressed);
+                suppressed = 0;
+                lastLog = nowTicks;
+                logged = true;
+            } else {
+                suppressed++;
+            }
         }
     }
     vTaskDelete(NULL);
