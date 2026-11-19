@@ -4,11 +4,6 @@
 #include "board_config.h"
 #include "ibus.h"
 #include "ibus_config.h"
-#include "cdc.h"
-#include "comfort.h"
-#include "a2dp_sink.h"
-#include "hfp_client.h"
-#include "audio_output.h"
 #include "esp_log.h"
 #include "driver/gpio.h"
 #include "driver/uart.h"
@@ -22,29 +17,24 @@
 _Static_assert(ORANGEBUS_IBUS_TX < 32 && ORANGEBUS_PWR_HOLD < 32,
                "TX and PWR_HOLD must share GPIO_OUT_REG for the simultaneous power-off write");
 
-typedef enum { PM_RUNNING, PM_POWERING_OFF } pm_state_t;
+/* BlueBus HandlerContext_t powerStatus: ON = EN released (normal operation),
+ * OFF = EN and TXD pulled low (power-off requested). */
+typedef enum { PM_POWER_ON, PM_POWER_OFF } pm_state_t;
 
 struct power_manager_t {
     power_manager_deps_t d;
     pm_state_t state;
     uint32_t bootMs;
-    uint32_t offStartMs;
-    uint32_t retryAfterMs;
-    uint32_t failedOffCount;
+    uint32_t lastPolicyMs;
+    uint32_t offAttempts;     /* power-off attempts since the bus was last active */
+    uint32_t totalAttempts;
     volatile bool forceOff;   /* set by the CLI task */
     bool txDetached;          /* GPIO17 taken away from UART2 for the power-off */
-    const char *blockReason;
 };
 
 static uint32_t now_ms(void)
 {
     return xTaskGetTickCount() * portTICK_PERIOD_MS;
-}
-
-/* Wrap-safe "now is at or after deadline" for uint32 millisecond timestamps. */
-static bool time_reached(uint32_t now, uint32_t deadline)
-{
-    return (int32_t)(now - deadline) >= 0;
 }
 
 /* ATA663254: an EN falling edge enters Sleep (LDO off -> R10 pulls U7 CTRL low
@@ -104,91 +94,99 @@ void power_manager_init(power_manager_t *pm)
     };
     gpio_config(&io);
     gpio_set_level((gpio_num_t)ORANGEBUS_PWR_HOLD, 1);
-    pm->state = PM_RUNNING;
+    pm->state = PM_POWER_ON;
     pm->txDetached = false;
     pm->bootMs = now_ms();
-    pm->retryAfterMs = pm->bootMs;
-    ESP_LOGI(TAG, "Power manager ready (ATA663254, PWR_HOLD=GPIO%d, gate=%d, idle=%ds)",
+    pm->lastPolicyMs = pm->bootMs;
+    ESP_LOGI(TAG, "Power manager ready (ATA663254, PWR_HOLD=GPIO%d, gate=%d, timeout=%ds)",
         ORANGEBUS_PWR_HOLD, ibus_config_get(pm->d.config, "pwr_gate"),
-        ibus_config_get(pm->d.config, "pwr_idle_s"));
+        ORANGEBUS_PWR_TIMEOUT_MS / 1000);
 }
 
-static bool may_power_off(power_manager_t *pm, uint32_t now)
+/* Time since the last raw byte on the I-BUS. Like BlueBus rxLastStamp it counts
+ * every byte (our own echoes included) and starts at 0, so a board that never
+ * hears the bus switches off ORANGEBUS_PWR_TIMEOUT_MS after boot. */
+static uint32_t bus_idle_ms(const power_manager_t *pm, uint32_t now)
 {
-    uint32_t idleMs = (uint32_t)ibus_config_get(pm->d.config, "pwr_idle_s") * 1000;
-    uint32_t busIdleMs = now - ibus_get_last_rx_ms(pm->d.ibus);
-    orangebus_hfp_state_t hfp = hfp_client_get_state(pm->d.hfp);
-
-    if (!ibus_config_get(pm->d.config, "pwr_gate"))  { pm->blockReason = "disabled"; return false; }
-    if (ibus_is_debug_mode(pm->d.ibus))               { pm->blockReason = "ibus debug"; return false; }
-    if (now - pm->bootMs < ORANGEBUS_PWR_MIN_AWAKE_MS) { pm->blockReason = "min awake"; return false; }
-    if (!time_reached(now, pm->retryAfterMs))         { pm->blockReason = "retry back-off"; return false; }
-    if (cdc_is_ignition_on(pm->d.cdc) && busIdleMs < ORANGEBUS_PWR_IGN_STALE_MS) {
-        pm->blockReason = "ignition on"; return false;
-    }
-    if (busIdleMs < idleMs)                           { pm->blockReason = "bus active"; return false; }
-    if (hfp == ORANGEBUS_HFP_INCOMING || hfp == ORANGEBUS_HFP_OUTGOING
-        || hfp == ORANGEBUS_HFP_ACTIVE || hfp == ORANGEBUS_HFP_AUDIO_OPEN) {
-        pm->blockReason = "call"; return false;
-    }
-    if (a2dp_sink_get_state(pm->d.a2dp) == ORANGEBUS_A2DP_PLAYING) { pm->blockReason = "playing"; return false; }
-    if (comfort_is_busy(pm->d.comfort))               { pm->blockReason = "comfort pending"; return false; }
-    pm->blockReason = NULL;
-    return true;
+    return now - ibus_get_last_rx_byte_ms(pm->d.ibus);
 }
 
-static void begin_power_off(power_manager_t *pm, uint32_t now, bool forced)
+static void power_off(power_manager_t *pm, bool forced)
 {
-    ESP_LOGW(TAG, "Powering off (%s)", forced ? "forced from CLI" : "bus idle, ignition off");
-    audio_output_set_mute(pm->d.audio, true);
-    /* Don't cut the transceiver mid-frame. */
+    pm->offAttempts++;
+    pm->totalAttempts++;
+    /* Every attempt repeats every 2 s while the board stays up (USB power on
+     * the bench), so only the first and every 30th are logged. */
+    if (pm->offAttempts % 30 == 1) {
+        ESP_LOGW(TAG, "Powering off (%s, attempt %lu)",
+            forced ? "forced from CLI" : "no I-BUS byte for 61 s",
+            (unsigned long)pm->offAttempts);
+    }
+    /* Don't cut the transceiver mid-frame (BlueBus: UARTDestroy + 500 us). */
     uart_wait_tx_done(ORANGEBUS_IBUS_UART_NUM, pdMS_TO_TICKS(100));
     pwr_hold_assert(pm);
-    pm->state = PM_POWERING_OFF;
-    pm->offStartMs = now;
+    pm->state = PM_POWER_OFF;
+}
+
+static void power_on(power_manager_t *pm)
+{
+    pwr_hold_release(pm);
+    pm->state = PM_POWER_ON;
+}
+
+/* BlueBus HandlerTimerPoweroff, once a second: after the timeout, alternate
+ * between pulling EN low (power off) and releasing it, so a power-off that did
+ * not take (bus wake-up, Silent mode, USB power) is retried every 2 s. */
+static void run_policy(power_manager_t *pm, uint32_t now, bool forced)
+{
+    if (forced) {
+        /* CLI test hook, gate or not. Undone a second later unless the bus is
+         * idle and gating enabled. */
+        if (pm->state == PM_POWER_ON) power_off(pm, true);
+        return;
+    }
+    if (!ibus_config_get(pm->d.config, "pwr_gate") || ibus_is_debug_mode(pm->d.ibus)) {
+        /* Disabled, or I-BUS debug mode (RX is not read, so the bus idle time
+         * means nothing): never stay switched off. */
+        if (pm->state == PM_POWER_OFF) power_on(pm);
+        pm->offAttempts = 0;
+        return;
+    }
+
+    if (bus_idle_ms(pm, now) >= ORANGEBUS_PWR_TIMEOUT_MS) {
+        if (pm->state == PM_POWER_ON) {
+            power_off(pm, false);
+        } else {
+            /* Re-enable EN so the next tick can pull it (and the LDO) low again. */
+            power_on(pm);
+        }
+    } else if (pm->state == PM_POWER_OFF) {
+        /* Unlike BlueBus (whose UART is destroyed, so it stays deaf) our RX
+         * keeps running: the bus woke the transceiver before the power dropped.
+         * Back to normal operation, or the ATA663254 would stay out of Normal
+         * mode and TX would stay disconnected. */
+        ESP_LOGW(TAG, "I-BUS active again, power-off cancelled");
+        power_on(pm);
+        pm->offAttempts = 0;
+    } else {
+        pm->offAttempts = 0;
+    }
 }
 
 void power_manager_tick(power_manager_t *pm)
 {
     if (!pm) return;
     uint32_t now = now_ms();
-
-    switch (pm->state) {
-    case PM_RUNNING: {
-        bool forced = pm->forceOff;
-        if (forced || may_power_off(pm, now)) {
-            pm->forceOff = false;
-            begin_power_off(pm, now, forced);
-        }
-        break;
-    }
-
-    case PM_POWERING_OFF:
-        /* Normally the 3V3 rail collapses within a few hundred ms and this never
-         * runs. Still alive means: the bus woke the ATA663254 again, the ESP32 is
-         * on USB power (bench), or the chip went to Silent instead of Sleep.
-         * Never reset here: release and keep running. */
-        if (now - pm->offStartMs >= ORANGEBUS_PWR_OFF_GRACE_MS) {
-            pwr_hold_release(pm);
-            audio_output_set_mute(pm->d.audio, false);
-            pm->failedOffCount++;
-            pm->retryAfterMs = now + ORANGEBUS_PWR_RETRY_MS;
-            pm->state = PM_RUNNING;
-            /* Retried every ~13 s: on USB power this never succeeds, so only
-             * the first failure and every 20th after it are logged. */
-            if (pm->failedOffCount % 20 == 1) {
-                ESP_LOGW(TAG, "Power-off did not happen (bus wake / USB power / Silent mode), "
-                    "retry in %d s (failed %lu times)", ORANGEBUS_PWR_RETRY_MS / 1000,
-                    (unsigned long)pm->failedOffCount);
-            }
-        }
-        break;
-    }
+    bool forced = pm->forceOff;
+    if (!forced && now - pm->lastPolicyMs < ORANGEBUS_PWR_POLICY_MS) return;
+    pm->lastPolicyMs = now;
+    pm->forceOff = false;
+    run_policy(pm, now, forced);
 }
 
 void power_manager_request_off(power_manager_t *pm)
 {
-    if (pm && pm->state == PM_RUNNING) pm->forceOff = true;
+    if (pm && pm->state == PM_POWER_ON) pm->forceOff = true;
 }
 
 void power_manager_print_status(const power_manager_t *pm)
@@ -203,12 +201,11 @@ int power_manager_format_status(const power_manager_t *pm, char *out, size_t out
     if (!out || outSize == 0) return 0;
     if (!pm) return snprintf(out, outSize, "not running");
     uint32_t now = now_ms();
-    return snprintf(out, outSize, "state=%s gate=%d idle=%ds up=%lus busIdle=%lus blocked=%s failedOff=%lu",
-        pm->state == PM_RUNNING ? "RUNNING" : "POWERING_OFF",
+    return snprintf(out, outSize, "state=%s gate=%d timeout=%ds up=%lus busIdle=%lus offAttempts=%lu",
+        pm->state == PM_POWER_ON ? "ON" : "OFF",
         ibus_config_get(pm->d.config, "pwr_gate"),
-        ibus_config_get(pm->d.config, "pwr_idle_s"),
+        ORANGEBUS_PWR_TIMEOUT_MS / 1000,
         (unsigned long)((now - pm->bootMs) / 1000),
-        (unsigned long)((now - ibus_get_last_rx_ms(pm->d.ibus)) / 1000),
-        pm->blockReason ? pm->blockReason : "-",
-        (unsigned long)pm->failedOffCount);
+        (unsigned long)(bus_idle_ms(pm, now) / 1000),
+        (unsigned long)pm->totalAttempts);
 }

@@ -64,12 +64,12 @@ static void on_cdc_ping(uint8_t *data, uint8_t len)
 }
 
 /* Like BlueBus HandlerIBusIKEIgnitionStatus: ignition off drops the phone's
- * audio links, so nothing (A2DP playback in particular) keeps the board
- * powered after the car is switched off. Unlike BlueBus (whose debug console
- * is a UART) we stay connectable - only hidden from discovery - because the
- * SPP debug app must always be able to get back in. Ignition on makes us
- * discoverable again and pages the phone we had. Runs only once Bluetooth is
- * up; ibus_task re-applies the state then (see bt_sync_ignition). */
+ * audio links, so nothing plays into a radio that is off. Unlike BlueBus
+ * (whose debug console is a UART) we stay connectable - only hidden from
+ * discovery - because the SPP debug app must always be able to get back in.
+ * Ignition on makes us discoverable again and pages the phone we had. Runs
+ * only once Bluetooth is up; ibus_task re-applies the state then (see
+ * bt_sync_ignition). */
 static void bt_follow_ignition(ibus_ctx_t *ic, bool on)
 {
     if (!bt_ready(ic)) return;
@@ -490,6 +490,7 @@ static void ibus_task(void *arg)
             ui_mid_tick(ic->uiMid);
             ui_bmbt_tick(ic->uiBmbt);
             comfort_tick(ic->comfort);
+            power_manager_tick(ic->power);
 
             if (ic->uiModeChanged) {
                 ic->uiModeChanged = false;
@@ -498,7 +499,6 @@ static void ibus_task(void *arg)
 
             /* Bluetooth/audio come up after the I-BUS (see app_run). */
             if (bt_ready(ic)) {
-                power_manager_tick(ic->power);
                 bt_sync_tick(ic);
             }
         }
@@ -549,7 +549,7 @@ void app_run(void)
 
     nvs_init();
 
-    /* ---------- Phase 1: I-BUS ---------- */
+    /* ---------- Phase 1: I-BUS, power ---------- */
     ibus_config_t *ibusConfig = ibus_config_create();
     ibus_config_init(ibusConfig);
 
@@ -597,6 +597,12 @@ void app_run(void)
     ic->uiBmbt = uiBmbt;
     ic->comfort = comfort;
 
+    /* Needs only the I-BUS: runs from boot like BlueBus, so a Bluetooth
+     * start-up that hangs cannot keep the board powered. */
+    power_manager_deps_t pmDeps = { .ibus = ibus, .config = ibusConfig };
+    ic->power = power_manager_create(&pmDeps);
+    power_manager_init(ic->power);
+
     ibus_register_callback(ibus, ORANGEBUS_IBUS_EVT_FIRST_FRAME, on_first_frame);
     ibus_register_callback(ibus, ORANGEBUS_IBUS_EVT_CDC_REQUEST, on_cdc_request);
     ibus_register_callback(ibus, ORANGEBUS_IBUS_EVT_CDC_PING, on_cdc_ping);
@@ -617,7 +623,7 @@ void app_run(void)
     }
     ESP_LOGI(TAG, "I-BUS active on UART2 (9600 8E1), starting Bluetooth...");
 
-    /* ---------- Phase 2: Bluetooth, audio, power, SPP, CLI ---------- */
+    /* ---------- Phase 2: Bluetooth, audio, SPP, CLI ---------- */
     bt_manager_init();
 
     audio_output_t *audio = audio_output_create();
@@ -657,13 +663,6 @@ void app_run(void)
     ic->a2dp = a2dp;
     ic->hfp = hfp;
     ic->audio = audio;
-
-    power_manager_deps_t pmDeps = {
-        .ibus = ibus, .config = ibusConfig, .cdc = cdc, .comfort = comfort,
-        .a2dp = a2dp, .hfp = hfp, .audio = audio,
-    };
-    ic->power = power_manager_create(&pmDeps);
-    power_manager_init(ic->power);
 
     spp_server_t *spp = spp_server_create(eq, ibus, cdc, tel, ibusConfig, comfort, avrcp, &ic->uiModeChanged);
     spp_server_set_eq_state(spp, eqState);

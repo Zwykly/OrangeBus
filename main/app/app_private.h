@@ -35,7 +35,7 @@ typedef struct {
     char lastArtist[81];
     char lastCallerId[TEL_CALLER_ID_MAX];
     volatile bool uiModeChanged;
-    /* Set once Bluetooth, audio and the power manager exist (release store).
+    /* Set once Bluetooth and audio exist (release store).
      * Until then ibus_task and the I-BUS callbacks must not touch them. */
     volatile bool btReady;
     bool mflVoiceHeld;   /* R/T button was held: suppress the release action */

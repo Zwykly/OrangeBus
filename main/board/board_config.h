@@ -31,13 +31,9 @@
  * internal pull-down, never use gpio_hold_en() or deep sleep on it. */
 #define ORANGEBUS_PWR_HOLD 27
 
-#define ORANGEBUS_PWR_MIN_AWAKE_MS   30000   /* never power off sooner after boot */
-#define ORANGEBUS_PWR_OFF_GRACE_MS    3000   /* still alive after this -> power-off failed */
-/* Back-off after a failed power-off. BlueBus retries every ~2 s; a short
- * back-off means a brief bus wake-up costs seconds, not minutes, of battery. */
-#define ORANGEBUS_PWR_RETRY_MS       10000
-/* A missed "ignition off" broadcast must not keep the board on forever: after
- * this much total bus silence the car is asleep whatever we last heard. */
-#define ORANGEBUS_PWR_IGN_STALE_MS  600000
+/* BlueBus HANDLER_POWER_TIMEOUT_MILLIS: no I-BUS byte for this long -> power off. */
+#define ORANGEBUS_PWR_TIMEOUT_MS     61000
+/* BlueBus HANDLER_INT_POWEROFF: the policy runs (and EN toggles) once a second. */
+#define ORANGEBUS_PWR_POLICY_MS       1000
 
 #endif

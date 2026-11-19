@@ -21,8 +21,7 @@ static const config_entry_t s_defaults[] = {
 {"comfort_locks",0},
 {"comfort_mirrors",0},
 {"meta_mode", 0},
-{"pwr_gate", 1},      /* 1 = power gating enabled, 0 = never switch off (bench) */
-{"pwr_idle_s", 60},   /* seconds of bus silence (ignition off) before power-off */
+{"pwr_gate", 1},      /* 1 = off after 61 s without an I-BUS byte, 0 = never (bench) */
 {"ibus_sniff", 0},    /* 1 = log CDC/audio frames, 2 = every frame (CDC_BUS tag), from boot */
 {"media_only", 0},    /* 1 = no hands-free profile: calls and the assistant stay on the phone */
 };
