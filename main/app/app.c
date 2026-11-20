@@ -257,6 +257,11 @@ static void on_cdc_request(uint8_t *data, uint8_t len)
             next ? ESP_AVRC_PT_CMD_FORWARD : ESP_AVRC_PT_CMD_BACKWARD);
         break;
     }
+    case ORANGEBUS_IBUS_CDC_CMD_RANDOM_MODE:
+        /* The radio's RND button: second byte 0x01 = on. Mirrored to the
+         * phone's shuffle (BlueBus only echoes it back to the radio). */
+        avrcp_controller_set_shuffle(ic->avrcp, len >= 2 && data[1] == 0x01);
+        break;
     default:
         break;
     }

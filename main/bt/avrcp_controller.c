@@ -32,6 +32,8 @@ struct avrcp_controller_t {
     bool meta_requesting;
     struct a2dp_sink_t *a2dp_sink;
     orangebus_a2dp_state_t *a2dp_state_ref;
+    bool connected;            /* AVRCP link up; atomic */
+    int8_t shuffle_wanted;     /* -1 = never asked this boot, else 0/1; atomic */
 };
 
 static avrcp_controller_t *s_instance = NULL;
@@ -131,6 +133,13 @@ static void on_avrcp_meta(avrcp_controller_t *ac, uint8_t attr_id, const uint8_t
     }
 }
 
+static void send_shuffle(avrcp_controller_t *ac, bool on)
+{
+    esp_err_t ret = esp_avrc_ct_send_set_player_value_cmd(next_txn_label(ac),
+        ESP_AVRC_PS_SHUFFLE_MODE, on ? ESP_AVRC_PS_SHUFFLE_ALL : ESP_AVRC_PS_SHUFFLE_OFF);
+    ESP_LOGI(TAG, "Shuffle %s: %s", on ? "on" : "off", esp_err_to_name(ret));
+}
+
 /* Zadanie worker przetwarzajace komendy passthrough z kolejki */
 static void avrcp_cmd_worker(void *arg)
 {
@@ -173,6 +182,7 @@ static void avrcp_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *pa
 
     switch (event) {
     case ESP_AVRC_CT_CONNECTION_STATE_EVT:
+        __atomic_store_n(&ac->connected, param->conn_stat.connected, __ATOMIC_RELAXED);
         if (param->conn_stat.connected) {
             ESP_LOGI(TAG, "AVRCP Connected");
         } else {
@@ -189,6 +199,9 @@ static void avrcp_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *pa
         if (param->rmt_feats.feat_mask & ESP_AVRC_FEAT_META_DATA) {
             esp_avrc_ct_send_get_rn_capabilities_cmd(next_txn_label(ac));
             request_metadata_impl(ac);
+            /* A phone that reconnects gets the radio's RND state again. */
+            int8_t want = __atomic_load_n(&ac->shuffle_wanted, __ATOMIC_RELAXED);
+            if (want >= 0) send_shuffle(ac, want != 0);
         }
         ESP_LOGI(TAG, "AVRCP Remote features received");
         break;
@@ -242,6 +255,7 @@ avrcp_controller_t *avrcp_controller_create(void)
 {
     avrcp_controller_t *ac = calloc(1, sizeof(avrcp_controller_t));
     if (!ac) return NULL;
+    ac->shuffle_wanted = -1;
     ac->metaMutex = xSemaphoreCreateMutex();
     if (!ac->metaMutex) {
         free(ac);
@@ -289,6 +303,17 @@ void avrcp_controller_send_passthrough(avrcp_controller_t *ac, uint8_t cmd)
 void avrcp_controller_request_metadata(avrcp_controller_t *ac)
 {
     if (ac) request_metadata_impl(ac);
+}
+
+void avrcp_controller_set_shuffle(avrcp_controller_t *ac, bool on)
+{
+    if (!ac) return;
+    __atomic_store_n(&ac->shuffle_wanted, (int8_t)(on ? 1 : 0), __ATOMIC_RELAXED);
+    if (__atomic_load_n(&ac->connected, __ATOMIC_RELAXED)) {
+        send_shuffle(ac, on);
+    } else {
+        ESP_LOGI(TAG, "Shuffle %s: applied when the phone connects", on ? "on" : "off");
+    }
 }
 
 const orangebus_metadata_t *avrcp_controller_get_metadata(const avrcp_controller_t *ac)
