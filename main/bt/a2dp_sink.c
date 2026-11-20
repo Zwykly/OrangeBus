@@ -4,10 +4,16 @@
 #include "audio_output.h"
 #include "esp_log.h"
 #include "esp_a2dp_api.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
 #define TAG "A2DP_SINK"
+
+/* The last connected phone survives the cold boot at every bus wake-up, so
+ * the next drive can page it (see app.c bt_reconnect_tick). */
+#define PEER_NAMESPACE "bt"
+#define PEER_KEY       "last_peer"
 
 struct a2dp_sink_t {
     SemaphoreHandle_t lock;
@@ -18,6 +24,38 @@ struct a2dp_sink_t {
 };
 
 static a2dp_sink_t *s_instance = NULL;
+
+static void peer_load(a2dp_sink_t *sink)
+{
+    esp_bd_addr_t bda;
+    size_t size = sizeof(bda);
+    nvs_handle_t h;
+    esp_err_t ret = nvs_open(PEER_NAMESPACE, NVS_READONLY, &h);
+    if (ret == ESP_OK) {
+        ret = nvs_get_blob(h, PEER_KEY, bda, &size);
+        nvs_close(h);
+    }
+    if (ret != ESP_OK || size != sizeof(bda)) return;
+    xSemaphoreTake(sink->lock, portMAX_DELAY);
+    memcpy(sink->peer, bda, sizeof(bda));
+    sink->hasPeer = true;
+    xSemaphoreGive(sink->lock);
+    ESP_LOGI(TAG, "Last phone: %02X:%02X:%02X:%02X:%02X:%02X",
+             bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
+}
+
+/* Written only when the phone changes, to spare the flash. */
+static void peer_save(const esp_bd_addr_t bda)
+{
+    nvs_handle_t h;
+    esp_err_t ret = nvs_open(PEER_NAMESPACE, NVS_READWRITE, &h);
+    if (ret == ESP_OK) {
+        ret = nvs_set_blob(h, PEER_KEY, bda, sizeof(esp_bd_addr_t));
+        if (ret == ESP_OK) ret = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (ret != ESP_OK) ESP_LOGW(TAG, "Saving last phone failed: %s", esp_err_to_name(ret));
+}
 
 /* Callback przekazujacy przychodzace dane audio A2DP do wyjscia audio */
 static void a2dp_data_cb(const uint8_t *data, uint32_t len)
@@ -37,9 +75,12 @@ static void a2dp_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
     case ESP_A2D_CONNECTION_STATE_EVT:
         if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
             if (sink->lock) xSemaphoreTake(sink->lock, portMAX_DELAY);
+            bool changed = !sink->hasPeer
+                || memcmp(sink->peer, param->conn_stat.remote_bda, sizeof(esp_bd_addr_t)) != 0;
             memcpy(sink->peer, param->conn_stat.remote_bda, sizeof(esp_bd_addr_t));
             sink->hasPeer = true;
             if (sink->lock) xSemaphoreGive(sink->lock);
+            if (changed) peer_save(param->conn_stat.remote_bda);
             a2dp_sink_set_state(sink, ORANGEBUS_A2DP_CONNECTED);
             ESP_LOGI(TAG, "A2DP Connected");
         } else if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
@@ -177,6 +218,7 @@ void a2dp_sink_connect(a2dp_sink_t *sink, const uint8_t bda[6])
 esp_err_t a2dp_sink_register_callbacks(a2dp_sink_t *sink)
 {
     if (!sink) return ESP_ERR_INVALID_ARG;
+    peer_load(sink);
     s_instance = sink;
     esp_a2d_register_callback(a2dp_cb);
     esp_err_t ret = esp_a2d_sink_init();

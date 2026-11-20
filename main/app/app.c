@@ -24,6 +24,8 @@
 #include "power_manager.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
+#include <stdlib.h>
+#include <string.h>
 #include "esp_task_wdt.h"
 #include "esp_gap_bt_api.h"
 #include "esp_avrc_api.h"
@@ -64,13 +66,80 @@ static void on_cdc_ping(uint8_t *data, uint8_t len)
     cdc_on_ping(s_ibus_ctx->cdc);
 }
 
+/* Phones leave reconnecting to the car kit, and every drive starts from a cold
+ * boot, so with the ignition on we page the phone saved in NVS ourselves (like
+ * BlueBus reconnecting to its last device). Retried while the phone is not in
+ * range yet - the driver is still walking to the car - then left to the phone. */
+#define APP_BT_RECONNECT_INTERVAL_MS 15000
+#define APP_BT_RECONNECT_MAX_TRIES   20     /* ~5 min of paging per ignition on */
+#define APP_BT_RECONNECT_NO_IGN_MS   10000  /* bench: no IKE has answered by then */
+
+static void bt_reconnect_restart(ibus_ctx_t *ic)
+{
+    ic->btReconnectTries = 0;
+    ic->btReconnectAtMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
+}
+
+/* A phone whose pairing we lost (bonds erased) would only fail authentication. */
+static bool bt_is_bonded(const uint8_t bda[6])
+{
+    int num = esp_bt_gap_get_bond_device_num();
+    if (num <= 0) return false;
+    esp_bd_addr_t *list = malloc(num * sizeof(esp_bd_addr_t));
+    if (!list) return true;   /* cannot tell: let the page decide */
+    bool found = false;
+    if (esp_bt_gap_get_bond_device_list(&num, list) == ESP_OK) {
+        for (int i = 0; i < num && !found; i++) {
+            found = memcmp(list[i], bda, sizeof(esp_bd_addr_t)) == 0;
+        }
+    }
+    free(list);
+    return found;
+}
+
+/* ibus_task tick, Bluetooth up. Stops for this ignition cycle once any phone
+ * connects (A2DP or calls): a phone dropped later is not paged back, so the
+ * driver can still disconnect it from the phone. */
+static void bt_reconnect_tick(ibus_ctx_t *ic)
+{
+    if (ic->btReleased || ic->btReconnectTries >= APP_BT_RECONNECT_MAX_TRIES) return;
+    uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    if (ic->ignReported ? !cdc_is_ignition_on(ic->cdc) : now < APP_BT_RECONNECT_NO_IGN_MS) {
+        return;
+    }
+    if (a2dp_sink_get_state(ic->a2dp) >= ORANGEBUS_A2DP_CONNECTED
+        || hfp_client_get_state(ic->hfp) != ORANGEBUS_HFP_IDLE) {
+        ic->btReconnectTries = APP_BT_RECONNECT_MAX_TRIES;
+        return;
+    }
+    if ((int32_t)(now - ic->btReconnectAtMs) < 0) return;
+
+    uint8_t bda[6];
+    if (!a2dp_sink_get_peer(ic->a2dp, bda)) {
+        ic->btReconnectTries = APP_BT_RECONNECT_MAX_TRIES;
+        return;
+    }
+    if (!bt_is_bonded(bda)) {
+        ESP_LOGI(TAG, "Last phone is no longer paired, not paging it");
+        ic->btReconnectTries = APP_BT_RECONNECT_MAX_TRIES;
+        return;
+    }
+    ic->btReconnectTries++;
+    ic->btReconnectAtMs = now + APP_BT_RECONNECT_INTERVAL_MS;
+    ESP_LOGI(TAG, "Paging last phone %02X:%02X:%02X:%02X:%02X:%02X (try %u/%u)",
+             bda[0], bda[1], bda[2], bda[3], bda[4], bda[5],
+             ic->btReconnectTries, APP_BT_RECONNECT_MAX_TRIES);
+    a2dp_sink_connect(ic->a2dp, bda);
+    hfp_client_connect(ic->hfp, bda);
+}
+
 /* Like BlueBus HandlerIBusIKEIgnitionStatus: ignition off drops the phone's
  * audio links, so nothing plays into a radio that is off. Unlike BlueBus
  * (whose debug console is a UART) we stay connectable - only hidden from
  * discovery - because the SPP debug app must always be able to get back in.
- * Ignition on makes us discoverable again and pages the phone we had. Runs
- * only once Bluetooth is up; ibus_task re-applies the state then (see
- * bt_sync_ignition). */
+ * Ignition on makes us discoverable again and pages the last phone again (see
+ * bt_reconnect_tick). Runs only once Bluetooth is up; ibus_task re-applies
+ * the state then (see bt_sync_ignition). */
 static void bt_follow_ignition(ibus_ctx_t *ic, bool on)
 {
     if (!bt_ready(ic)) return;
@@ -84,16 +153,8 @@ static void bt_follow_ignition(ibus_ctx_t *ic, bool on)
     } else if (ic->btReleased) {
         ic->btReleased = false;
         esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
-        uint8_t bda[6];
-        if (a2dp_sink_get_peer(ic->a2dp, bda)
-            && a2dp_sink_get_state(ic->a2dp) < ORANGEBUS_A2DP_CONNECTED) {
-            ESP_LOGI(TAG, "Ignition on: reconnecting %02X:%02X:%02X:%02X:%02X:%02X",
-                     bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
-            a2dp_sink_connect(ic->a2dp, bda);
-            hfp_client_connect(ic->hfp, bda);
-        } else {
-            ESP_LOGI(TAG, "Ignition on: Bluetooth connectable");
-        }
+        ESP_LOGI(TAG, "Ignition on: Bluetooth discoverable");
+        bt_reconnect_restart(ic);
     }
 }
 
@@ -505,6 +566,7 @@ static void ibus_task(void *arg)
             /* Bluetooth/audio come up after the I-BUS (see app_run). */
             if (bt_ready(ic)) {
                 bt_sync_tick(ic);
+                bt_reconnect_tick(ic);
             }
         }
 

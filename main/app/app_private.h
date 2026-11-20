@@ -47,6 +47,9 @@ typedef struct {
     bool ignReported;   /* the IKE (or KL-99) has told us an ignition state */
     bool btReleased;    /* ignition off: phone dropped, not connectable */
     bool btIgnSynced;   /* ignition state applied to Bluetooth once it came up */
+    /* Paging the last phone (app.c bt_reconnect_tick). */
+    uint32_t btReconnectAtMs;   /* next page attempt, tick ms */
+    uint8_t btReconnectTries;   /* attempts this ignition cycle; MAX = done */
 } ibus_ctx_t;
 
 /* Aktywuje interfejs UI zgodnie z konfiguracja (ui_mode). ibus_task only. */

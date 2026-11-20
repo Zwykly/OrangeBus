@@ -17,7 +17,8 @@ void a2dp_sink_set_state(a2dp_sink_t *sink, orangebus_a2dp_state_t state);
 orangebus_a2dp_state_t *a2dp_sink_get_state_ptr(a2dp_sink_t *sink);
 const char *a2dp_sink_state_str(orangebus_a2dp_state_t state);
 
-/* Address of the phone connected now or last (false if none since boot). */
+/* Address of the phone connected now or last; kept in NVS across boots
+ * (false if no phone ever connected). */
 bool a2dp_sink_get_peer(a2dp_sink_t *sink, uint8_t bda[6]);
 /* Drops the A2DP link (no-op when not connected). */
 void a2dp_sink_disconnect(a2dp_sink_t *sink);
