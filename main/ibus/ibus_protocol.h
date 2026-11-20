@@ -163,8 +163,13 @@
 #define ORANGEBUS_IBUS_CMD_GT_CLEAR 0x63
 #define ORANGEBUS_IBUS_CMD_GT_CHANGE_UI_REQ 0x20
 #define ORANGEBUS_IBUS_CMD_GT_MENU_SELECT 0x31
+#define ORANGEBUS_IBUS_CMD_GT_SCREEN_MODE_SET 0x45 /* GT: DB1 bit0 = 1 nav owns the screen, 0 radio */
 
 /* --- MIR (Business Nav) - maks. dlugosc tekstu --- */
 #define ORANGEBUS_IBUS_MIR_MAX_CHARS 11
+/* RAD -> GT 0x23 layout byte the radio uses for its own CD text ("CD 7-..") */
+#define ORANGEBUS_IBUS_RAD_TITLE_CDC_MIR 0xC4
+/* Shows as a blank where a leading 0x20 would be dropped by the display */
+#define ORANGEBUS_IBUS_RAD_SPACE_CHAR_ALT 0x9D
 
 #endif

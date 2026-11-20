@@ -41,6 +41,8 @@ typedef enum {
     ORANGEBUS_IBUS_EVT_GM_STATUS,
     ORANGEBUS_IBUS_EVT_LM_STATUS,
     ORANGEBUS_IBUS_EVT_DOOR_LOCK,
+    ORANGEBUS_IBUS_EVT_RAD_CD_TEXT,       /* radio wrote its own CD text to the MIR (0x23 C4) */
+    ORANGEBUS_IBUS_EVT_GT_SCREEN_MODE,    /* GT took / gave back the screen (0x45) */
     ORANGEBUS_IBUS_EVT_COUNT,
 } orangebus_ibus_event_t;
 

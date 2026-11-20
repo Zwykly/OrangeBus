@@ -17,6 +17,7 @@
 #include "tel.h"
 #include "ui_cd53.h"
 #include "ui_mir.h"
+#include "ui_scroll.h"
 #include "ui_mid.h"
 #include "ui_bmbt.h"
 #include "comfort.h"
@@ -167,8 +168,10 @@ static void on_cdc_request(uint8_t *data, uint8_t len)
     }
     if (command == ORANGEBUS_IBUS_CDC_CMD_START_PLAYING) {
         ui_mid_on_cdc_start(ic->uiMid);
+        ui_mir_on_cdc_start(ic->uiMir);
     } else if (command == ORANGEBUS_IBUS_CDC_CMD_STOP_PLAYING) {
         ui_mid_on_cdc_stop(ic->uiMid);
+        ui_mir_on_cdc_stop(ic->uiMir);
     }
     if (!bt_ready(ic)) return;
 
@@ -289,6 +292,22 @@ static void on_rad_volume(uint8_t *data, uint8_t len)
     }
 }
 
+/* Callback: the MIR radio wrote its own CD text ("CD 7-..") - ours goes
+ * straight back over it (BlueBus CD53IBusRADWriteDisplay). */
+static void on_rad_cd_text(uint8_t *data, uint8_t len)
+{
+    (void)data;
+    (void)len;
+    ui_mir_on_radio_text(s_ibus_ctx->uiMir);
+}
+
+/* Callback: GT screen owner (0x45, bit0 = navigation). */
+static void on_gt_screen_mode(uint8_t *data, uint8_t len)
+{
+    if (len < 1) return;
+    ui_mir_on_screen_mode(s_ibus_ctx->uiMir, (data[0] & 0x01) != 0);
+}
+
 /* Callback: status GM (wariant ZKE) - wykrywanie sprzetu dla komfortu */
 static void on_gm_status(uint8_t *data, uint8_t len)
 {
@@ -327,9 +346,31 @@ void set_active_ui(ibus_ctx_t *ic)
     ui_mir_set_active(ic->uiMir, uiMode == ORANGEBUS_UI_MODE_MIR);
 }
 
-/* Formatuje metadane utworu i wysyla do aktywnego interfejsu UI.
- * metaMode steruje formatem wyswietlania: 0=tytul-artysta, 1=artysta-tytul,
- * 2=tytul, 3=tytul|artysta */
+/* Formats the track info. metaMode: 0=title-artist, 1=artist-title,
+ * 2=title, 3=title|artist. compact caps each field so the line fits 24
+ * characters (displays that cannot scroll); otherwise the text is complete. */
+static void format_metadata(const orangebus_metadata_t *meta, bool playing, uint8_t metaMode,
+                            bool compact, char *out, size_t outSize)
+{
+    const int all = (int)sizeof(meta->title);
+    if (!meta->title[0]) {
+        snprintf(out, outSize, "%s", playing ? "Streaming" : "Bluetooth");
+    } else if (!meta->artist[0] || metaMode == 2) {
+        snprintf(out, outSize, "%.*s", compact ? 24 : all, meta->title);
+    } else if (metaMode == 1) {
+        int cap = compact ? 8 : all;
+        snprintf(out, outSize, "%.*s - %.*s", cap, meta->artist, cap, meta->title);
+    } else if (metaMode == 3) {
+        snprintf(out, outSize, "%.*s|%.*s", compact ? 12 : all, meta->title,
+                 compact ? 11 : all, meta->artist);
+    } else {
+        int cap = compact ? 10 : all;
+        snprintf(out, outSize, "%.*s - %.*s", cap, meta->title, cap, meta->artist);
+    }
+}
+
+/* Formats track info for the active UI and shows it. The MIR scrolls, so it
+ * gets the full text; the MID and CD53 keep the compact 24-char version. */
 void send_metadata_to_ui(ibus_ctx_t *ic, const orangebus_metadata_t *meta, bool playing)
 {
     if (!meta) return;
@@ -337,54 +378,18 @@ void send_metadata_to_ui(ibus_ctx_t *ic, const orangebus_metadata_t *meta, bool 
     uint8_t metaMode = ibus_config_get(ic->config, "meta_mode");
 
     char metaText[ORANGEBUS_IBUS_MID_MAX_CHARS + 1];
-    switch (metaMode) {
-    case 1:
-        if (meta->artist[0] && meta->title[0]) {
-            snprintf(metaText, sizeof(metaText), "%.8s - %.8s", meta->artist, meta->title);
-        } else if (meta->title[0]) {
-            snprintf(metaText, sizeof(metaText), "%.24s", meta->title);
-        } else {
-            strncpy(metaText, playing ? "Streaming" : "Bluetooth", sizeof(metaText) - 1);
-            metaText[sizeof(metaText) - 1] = '\0';
-        }
-        break;
-    case 2:
-        if (meta->title[0]) {
-            snprintf(metaText, sizeof(metaText), "%.24s", meta->title);
-        } else {
-            strncpy(metaText, playing ? "Streaming" : "Bluetooth", sizeof(metaText) - 1);
-            metaText[sizeof(metaText) - 1] = '\0';
-        }
-        break;
-    case 3:
-        if (meta->title[0] && meta->artist[0]) {
-            snprintf(metaText, sizeof(metaText), "%.12s|%.11s", meta->title, meta->artist);
-        } else if (meta->title[0]) {
-            snprintf(metaText, sizeof(metaText), "%.24s", meta->title);
-        } else {
-            strncpy(metaText, playing ? "Streaming" : "Bluetooth", sizeof(metaText) - 1);
-            metaText[sizeof(metaText) - 1] = '\0';
-        }
-        break;
-    default:
-        if (meta->title[0] && meta->artist[0]) {
-            snprintf(metaText, sizeof(metaText), "%.10s - %.10s", meta->title, meta->artist);
-        } else if (meta->title[0]) {
-            snprintf(metaText, sizeof(metaText), "%.24s", meta->title);
-        } else {
-            strncpy(metaText, playing ? "Streaming" : "Bluetooth", sizeof(metaText) - 1);
-            metaText[sizeof(metaText) - 1] = '\0';
-        }
-        break;
-    }
+    format_metadata(meta, playing, metaMode, true, metaText, sizeof(metaText));
 
     switch (uiMode) {
     case ORANGEBUS_UI_MODE_CD53:
         ui_cd53_show_title(ic->uiCd53, metaText);
         break;
-    case ORANGEBUS_UI_MODE_MIR:
-        ui_mir_show_title(ic->uiMir, metaText);
+    case ORANGEBUS_UI_MODE_MIR: {
+        char fullText[UI_SCROLL_TEXT_MAX];
+        format_metadata(meta, playing, metaMode, false, fullText, sizeof(fullText));
+        ui_mir_show_title(ic->uiMir, fullText);
         break;
+    }
     case ORANGEBUS_UI_MODE_MID:
         ui_mid_show_title(ic->uiMid, metaText);
         break;
@@ -613,6 +618,8 @@ void app_run(void)
     ibus_register_callback(ibus, ORANGEBUS_IBUS_EVT_GM_STATUS, on_gm_status);
     ibus_register_callback(ibus, ORANGEBUS_IBUS_EVT_LM_STATUS, on_lm_status);
     ibus_register_callback(ibus, ORANGEBUS_IBUS_EVT_DOOR_LOCK, on_door_lock);
+    ibus_register_callback(ibus, ORANGEBUS_IBUS_EVT_RAD_CD_TEXT, on_rad_cd_text);
+    ibus_register_callback(ibus, ORANGEBUS_IBUS_EVT_GT_SCREEN_MODE, on_gt_screen_mode);
 
     set_active_ui(ic);
 

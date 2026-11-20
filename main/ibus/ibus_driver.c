@@ -93,6 +93,12 @@ static void process_packet(ibus_t *ibus, uint8_t *pkt, uint8_t len)
          * Steps to the DSP/amplifier are the radio's own volume: following
          * them as well attenuated the music twice and could drift it to 0. */
         dispatch_event(ibus, ORANGEBUS_IBUS_EVT_RAD_VOLUME, data, dataLen);
+    } else if (src == ORANGEBUS_IBUS_DEV_RAD && dst == ORANGEBUS_IBUS_DEV_GT
+               && cmd == ORANGEBUS_IBUS_CMD_GT_WRITE_TITLE && dataLen >= 1
+               && data[0] == ORANGEBUS_IBUS_RAD_TITLE_CDC_MIR) {
+        /* The MIR radio drew its own CD text ("CD 7-..") over ours. Our
+         * frames use layout 0x40, so they never land here. */
+        dispatch_event(ibus, ORANGEBUS_IBUS_EVT_RAD_CD_TEXT, data, dataLen);
     } else if (src == ORANGEBUS_IBUS_DEV_MFL) {
         if (cmd == ORANGEBUS_IBUS_MFL_CMD_BTN_PRESS) {
             dispatch_event(ibus, ORANGEBUS_IBUS_EVT_MFL_BUTTON, data, dataLen);
@@ -114,6 +120,8 @@ static void process_packet(ibus_t *ibus, uint8_t *pkt, uint8_t len)
             dispatch_event(ibus, ORANGEBUS_IBUS_EVT_GT_MENU_SELECT, data, dataLen);
         } else if (cmd == ORANGEBUS_IBUS_CMD_GT_CHANGE_UI_REQ) {
             dispatch_event(ibus, ORANGEBUS_IBUS_EVT_GT_CHANGE_UI_REQ, data, dataLen);
+        } else if (cmd == ORANGEBUS_IBUS_CMD_GT_SCREEN_MODE_SET && dataLen >= 1) {
+            dispatch_event(ibus, ORANGEBUS_IBUS_EVT_GT_SCREEN_MODE, data, dataLen);
         }
     } else if (src == ORANGEBUS_IBUS_DEV_PDC) {
         dispatch_event(ibus, ORANGEBUS_IBUS_EVT_PDC_STATUS, data, dataLen);

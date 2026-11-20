@@ -22,6 +22,7 @@ SRCS
     "ui/ui_cd53.c"
     "ui/ui_mid.c"
     "ui/ui_mir.c"
+    "ui/ui_scroll.c"
     "emulator/cdc.c"
     "emulator/tel.c"
     "comfort/comfort.c"
