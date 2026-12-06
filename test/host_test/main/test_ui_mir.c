@@ -1,5 +1,6 @@
-/* MIR (Business Nav) display: when we may write, replacing the radio's own
- * CD text, handing the screen to the navigation, blanking on ignition off. */
+/* Tests for the MIR (Business navigation) display: when we may write to
+ * it, replacing the radio's own CD text, giving the screen up to the
+ * navigation, and clearing it when the ignition goes off. */
 #include "test_support.h"
 #include "unity_fixture.h"
 

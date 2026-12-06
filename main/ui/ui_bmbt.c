@@ -1,3 +1,9 @@
+/*
+ * Track info on the navigation screen (the on-board monitor, "BMBT").
+ * Shows a simple page with the title, artist, album and whether the music
+ * is playing or paused, and redraws it every few seconds.
+ */
+
 #include "ui_bmbt.h"
 #include <stdlib.h>
 #include <string.h>
@@ -8,20 +14,22 @@
 #include "ibus.h"
 
 #define TAG "UI_BMBT"
-#define BMBT_REFRESH_INTERVAL 5000
+#define BMBT_REFRESH_INTERVAL 5000   /* redraw the page this often */
 
 struct ui_bmbt_t {
     ibus_t *ibus;
     ibus_config_t *config;
     bool ignitionOn;
-    bool active;
-    bool playing;
-    uint32_t lastRefresh;
+    bool active;          /* this display driver is the one in use */
+    bool playing;         /* music is playing (not paused) */
+    uint32_t lastRefresh; /* when the page was last drawn */
     char title[UI_BMBT_META_MAX];
     char artist[UI_BMBT_META_MAX];
     char album[UI_BMBT_META_MAX];
 };
 
+/* Draws the whole page: clears our old text, then writes the heading,
+ * the track info, a "Settings..." line and the play/pause state. */
 static void bmbt_show_dashboard(ui_bmbt_t *ui)
 {
     if (!ui->active) return;
@@ -45,7 +53,8 @@ static void bmbt_show_dashboard(ui_bmbt_t *ui)
     ibus_send_gt_write_index(ui->ibus, 5, ui->playing ? "[Playing]" : "[Paused]");
 }
 
-/* Tworzy nową instancję UI BMBT */
+/* Creates the BMBT display driver. Returns NULL if there is not enough
+ * memory. */
 ui_bmbt_t *ui_bmbt_create(ibus_t *ibus, ibus_config_t *config)
 {
     ui_bmbt_t *ui = calloc(1, sizeof(ui_bmbt_t));
@@ -60,7 +69,7 @@ void ui_bmbt_destroy(ui_bmbt_t *ui)
     free(ui);
 }
 
-/* Inicjalizuje stan UI BMBT */
+/* Starts with no text and the ignition off. */
 esp_err_t ui_bmbt_init(ui_bmbt_t *ui)
 {
     if (!ui) return ESP_ERR_INVALID_ARG;
@@ -74,7 +83,7 @@ esp_err_t ui_bmbt_init(ui_bmbt_t *ui)
     return ESP_OK;
 }
 
-/* Okresowe odświeżanie wyświetlacza BMBT */
+/* Runs every 100 ms: redraws the page every BMBT_REFRESH_INTERVAL. */
 void ui_bmbt_tick(ui_bmbt_t *ui)
 {
     if (!ui || !ui->active || !ui->ignitionOn) return;
@@ -85,6 +94,7 @@ void ui_bmbt_tick(ui_bmbt_t *ui)
     }
 }
 
+/* New track info: store it and redraw the page. */
 void ui_bmbt_on_metadata(ui_bmbt_t *ui, const char *title, const char *artist, const char *album)
 {
     if (!ui) return;
@@ -106,6 +116,7 @@ void ui_bmbt_on_metadata(ui_bmbt_t *ui, const char *title, const char *artist, c
     }
 }
 
+/* Music started or paused: redraw the page. */
 void ui_bmbt_on_playback(ui_bmbt_t *ui, bool playing)
 {
     if (!ui) return;
@@ -116,7 +127,7 @@ void ui_bmbt_on_playback(ui_bmbt_t *ui, bool playing)
     }
 }
 
-/* Reaguje na zmianę stanu zapłonu */
+/* Follows the ignition. */
 void ui_bmbt_on_ignition(ui_bmbt_t *ui, bool on)
 {
     if (!ui) return;
@@ -129,7 +140,7 @@ void ui_bmbt_on_ignition(ui_bmbt_t *ui, bool on)
     }
 }
 
-/* Czyści wyświetlacz BMBT */
+/* Removes our text from the display. */
 void ui_bmbt_clear(ui_bmbt_t *ui)
 {
     if (!ui) return;
@@ -138,7 +149,8 @@ void ui_bmbt_clear(ui_bmbt_t *ui)
     }
 }
 
-/* Ustawia aktywność UI BMBT */
+/* Switches this display driver on or off. When switched off, our page is
+ * cleared. */
 void ui_bmbt_set_active(ui_bmbt_t *ui, bool active)
 {
     if (!ui) return;

@@ -1,3 +1,12 @@
+/*
+ * Track info on the MIR display (the radio display of the Business
+ * navigation system). The display fits 11 characters, so longer text
+ * scrolls.
+ *
+ * When we may write, and how we take the display back after the radio
+ * writes its own "CD 7-01" text.
+ */
+
 #include "ui_mir.h"
 #include <stdlib.h>
 #include <string.h>
@@ -8,32 +17,36 @@
 #include "ui_scroll.h"
 
 #define TAG "UI_MIR"
-/* Shown the moment the radio switches to CD, before any track info. */
+/* Shown as soon as the radio switches to CD, before any track info has
+ * arrived. */
 #define MIR_DEFAULT_TEXT "Bluetooth"
 
 struct ui_mir_t {
     ibus_t *ibus;
     ibus_config_t *config;
     bool ignitionOn;
-    bool active;
-    bool cdActive;     /* the radio is on its CD source (us) */
-    bool gtHasScreen;  /* the navigation owns the screen: hands off */
-    ui_scroll_t scroll;
+    bool active;       /* this display driver is the one in use */
+    bool cdActive;     /* the radio is playing from its CD source (us) */
+    bool gtHasScreen;  /* the navigation is using the screen: don't write */
+    ui_scroll_t scroll;   /* the text and how far it has scrolled */
 };
 
+/* Time since start-up in milliseconds. */
 static uint32_t now_ms(void)
 {
     return xTaskGetTickCount() * portTICK_PERIOD_MS;
 }
 
-/* Like BlueBus: only while the radio is on CD, shows the radio screen, and
- * the bus is awake (the phone may change track with the key out). */
+/* We may write only while the radio is playing from us, the radio (not the
+ * navigation) owns the screen, and the ignition is on - the phone may
+ * change track even with the key out, and that must not wake the car. Same
+ * rules as BlueBus. */
 static bool can_write(const ui_mir_t *ui)
 {
     return ui->active && ui->ignitionOn && ui->cdActive && !ui->gtHasScreen;
 }
 
-/* Sends whatever window of the text is due now. */
+/* Sends the part of the text that is due now, if any. */
 static void mir_update(ui_mir_t *ui)
 {
     if (!can_write(ui)) return;
@@ -43,7 +56,8 @@ static void mir_update(ui_mir_t *ui)
     }
 }
 
-/* Tworzy nową instancję UI MIR */
+/* Creates the MIR display driver. Returns NULL if there is not enough
+ * memory. */
 ui_mir_t *ui_mir_create(ibus_t *ibus, ibus_config_t *config)
 {
     ui_mir_t *ui = calloc(1, sizeof(ui_mir_t));
@@ -58,7 +72,7 @@ void ui_mir_destroy(ui_mir_t *ui)
     free(ui);
 }
 
-/* Inicjalizuje stan UI MIR */
+/* Starts with the default text and nothing shown. */
 esp_err_t ui_mir_init(ui_mir_t *ui)
 {
     if (!ui) return ESP_ERR_INVALID_ARG;
@@ -71,14 +85,14 @@ esp_err_t ui_mir_init(ui_mir_t *ui)
     return ESP_OK;
 }
 
-/* Every 100 ms: scrolls long text, resends short text every 10 s. */
+/* Every 100 ms: moves long text on, and sends short text again every 10 s. */
 void ui_mir_tick(ui_mir_t *ui)
 {
     if (!ui) return;
     mir_update(ui);
 }
 
-/* Wyświetla tytuł na ekranie MIR. The full text is kept and scrolled. */
+/* Shows new track info. The full text is kept and scrolls if too long. */
 void ui_mir_show_title(ui_mir_t *ui, const char *text)
 {
     if (!ui || !text) return;
@@ -87,7 +101,7 @@ void ui_mir_show_title(ui_mir_t *ui, const char *text)
     }
 }
 
-/* Czyści wyświetlacz MIR */
+/* Removes our text from the display. */
 void ui_mir_clear(ui_mir_t *ui)
 {
     if (!ui) return;
@@ -97,29 +111,31 @@ void ui_mir_clear(ui_mir_t *ui)
     }
 }
 
-/* Reaguje na zmianę stanu zapłonu */
+/* Follows the ignition. */
 void ui_mir_on_ignition(ui_mir_t *ui, bool on)
 {
     if (!ui) return;
     if (!on && ui->ignitionOn && can_write(ui)) {
-        /* Blank the display while the bus is still awake, but keep the text. */
+        /* Blank the display while the car is still awake, but remember the
+         * text for later. */
         ibus_send_business_nav_title(ui->ibus, "");
     }
     if (!on) {
-        /* The CDC emulator forgets playback with the ignition off; the radio
-         * sends CD start again when it comes back on CD. */
+        /* The CD changer forgets that it was playing when the ignition goes
+         * off. The radio sends "start" again when it switches back to CD. */
         ui->cdActive = false;
     }
     ui->ignitionOn = on;
 }
 
-/* The radio switched to the CD source: replace its "CD 7-.." at once. */
+/* The radio switched to the CD source: replace its "CD 7-.." text right
+ * away. */
 void ui_mir_on_cdc_start(ui_mir_t *ui)
 {
     if (!ui) return;
     if (!ui->cdActive) {
         ui->cdActive = true;
-        /* A stop/start cycle hands the screen back, as in BlueBus. */
+        /* Stopping and starting CD means the radio has the screen again.*/
         ui->gtHasScreen = false;
         if (ui_scroll_is_empty(&ui->scroll)) {
             ui_scroll_set_text(&ui->scroll, MIR_DEFAULT_TEXT);
@@ -129,13 +145,13 @@ void ui_mir_on_cdc_start(ui_mir_t *ui)
     mir_update(ui);
 }
 
-/* The radio left the CD source: its own text belongs on the screen now. */
+/* The radio switched away from CD: the display is the radio's again. */
 void ui_mir_on_cdc_stop(ui_mir_t *ui)
 {
     if (ui) ui->cdActive = false;
 }
 
-/* The radio drew its own CD text over ours: put ours straight back. */
+/* The radio wrote its own CD text over ours: put ours straight back. */
 void ui_mir_on_radio_text(ui_mir_t *ui)
 {
     if (!ui || !can_write(ui)) return;
@@ -143,7 +159,8 @@ void ui_mir_on_radio_text(ui_mir_t *ui)
     mir_update(ui);
 }
 
-/* GT 0x45: bit0 set = the navigation owns the screen, clear = the radio. */
+/* The navigation took over the screen (true) or gave it back to the radio
+ * (false). When it is given back, our text is shown again. */
 void ui_mir_on_screen_mode(ui_mir_t *ui, bool gtHasScreen)
 {
     if (!ui || ui->gtHasScreen == gtHasScreen) return;
@@ -157,7 +174,8 @@ void ui_mir_on_screen_mode(ui_mir_t *ui, bool gtHasScreen)
     }
 }
 
-/* Ustawia aktywność UI MIR */
+/* Switches this display driver on or off. When switched off, our text is
+ * removed. */
 void ui_mir_set_active(ui_mir_t *ui, bool active)
 {
     if (!ui) return;

@@ -1,3 +1,11 @@
+/*
+ * Bluetooth music remote control (AVRCP).
+ *
+ * Sends button presses to the phone (play, pause, next, previous, voice
+ * assistant, shuffle) and collects the track info (title, artist, album)
+ * the phone sends whenever the track changes.
+ */
+
 #include "avrcp_controller.h"
 #include "a2dp_sink.h"
 #include <stdlib.h>
@@ -12,32 +20,37 @@
 
 #define TAG "AVRCP_CTL"
 
-#define AVRCP_TL_MASK      0x0F
-#define AVRCP_CMD_QUEUE_LEN 8
+#define AVRCP_TL_MASK      0x0F   /* request numbers go from 0 to 15 and then start over */
+#define AVRCP_CMD_QUEUE_LEN 8      /* how many button presses can wait to be sent */
 
+/* One button press waiting to be sent. */
 typedef struct {
     uint8_t cmd;
 } avrcp_cmd_t;
 
 struct avrcp_controller_t {
-    QueueHandle_t cmd_queue;
-    TaskHandle_t worker_task;
-    TickType_t last_cmd_tick;
-    uint32_t txn_count;
-    SemaphoreHandle_t metaMutex;
-    orangebus_metadata_t metadata;   /* published: what the UI shows */
-    orangebus_metadata_t pending;    /* being collected for the next track */
-    uint8_t meta_field_count;
-    TimerHandle_t meta_timer;
-    bool meta_requesting;
+    QueueHandle_t cmd_queue;         /* button presses waiting to be sent */
+    TaskHandle_t worker_task;        /* the task that sends them */
+    TickType_t last_cmd_tick;        /* when the last button press was sent */
+    uint32_t txn_count;              /* counter for numbering requests */
+    SemaphoreHandle_t metaMutex;     /* lets only one task at a time touch the track info */
+    orangebus_metadata_t metadata;   /* finished track info: what the display shows */
+    orangebus_metadata_t pending;    /* track info being collected for the new track */
+    uint8_t meta_field_count;        /* which parts have arrived: 1 = title, 2 = artist, 4 = album */
+    TimerHandle_t meta_timer;        /* stops waiting for missing parts after 2 s */
+    bool meta_requesting;            /* we are waiting for track info */
     struct a2dp_sink_t *a2dp_sink;
-    orangebus_a2dp_state_t *a2dp_state_ref;
-    bool connected;            /* AVRCP link up; atomic */
-    int8_t shuffle_wanted;     /* -1 = never asked this boot, else 0/1; atomic */
+    orangebus_a2dp_state_t *a2dp_state_ref;   /* old way to report play/pause, see set_a2dp_sink */
+    bool connected;            /* the remote-control link is up (read and written as one safe step) */
+    int8_t shuffle_wanted;     /* -1 = not set since start-up, otherwise 0 off / 1 on (one safe step) */
 };
 
+/* The one remote control. A global because Bluetooth calls us without
+ * passing any pointer of ours. */
 static avrcp_controller_t *s_instance = NULL;
 
+/* Each request to the phone carries a number (0-15) so the phone's answer
+ * can be matched to it. Returns the next number. */
 static uint8_t next_txn_label(avrcp_controller_t *ac)
 {
     uint8_t tl = (uint8_t)(ac->txn_count & AVRCP_TL_MASK);
@@ -45,9 +58,11 @@ static uint8_t next_txn_label(avrcp_controller_t *ac)
     return tl;
 }
 
+/* Writes the new track info to the log. */
 static void notify_metadata(avrcp_controller_t *ac)
 {
-    /* Snapshot under the mutex: writers in on_avrcp_meta run in BTC context. */
+    /* Take a copy while holding the lock: the Bluetooth task may be
+     * writing new info at the same time. */
     orangebus_metadata_t snap;
     if (ac->metaMutex) xSemaphoreTake(ac->metaMutex, portMAX_DELAY);
     memcpy(&snap, &ac->metadata, sizeof(snap));
@@ -58,15 +73,18 @@ static void notify_metadata(avrcp_controller_t *ac)
              snap.album[0] ? snap.album : "-");
 }
 
-/* Copies the collected fields to the published metadata. Caller holds the
- * mutex. Publishing once per track (instead of clearing and refilling field
- * by field) keeps the display - and the I-BUS - to one update per change. */
+/* Makes the collected track info the current one. The caller must hold the
+ * lock. Swapping it in all at once (instead of clearing it and filling it
+ * part by part) means the display - and the I-BUS - is updated only once
+ * per track. */
 static void publish_pending_locked(avrcp_controller_t *ac)
 {
     memcpy(&ac->metadata, &ac->pending, sizeof(ac->metadata));
     ac->meta_requesting = false;
 }
 
+/* Starts collecting new track info: asks the phone for the title, artist
+ * and album. */
 static void request_metadata_impl(avrcp_controller_t *ac)
 {
     if (ac->metaMutex) xSemaphoreTake(ac->metaMutex, portMAX_DELAY);
@@ -79,6 +97,8 @@ static void request_metadata_impl(avrcp_controller_t *ac)
     esp_avrc_ct_send_metadata_cmd(next_txn_label(ac), ESP_AVRC_MD_ATTR_ALBUM);
 }
 
+/* Called 2 s after the last part of the track info arrived, if not all
+ * parts came. Uses whatever has arrived. */
 static void meta_timer_cb(TimerHandle_t timer)
 {
     avrcp_controller_t *ac = s_instance;
@@ -86,12 +106,15 @@ static void meta_timer_cb(TimerHandle_t timer)
     bool pending = false;
     if (ac->metaMutex) xSemaphoreTake(ac->metaMutex, portMAX_DELAY);
     pending = ac->meta_requesting;
-    /* Timed out: the phone did not send every field (e.g. no album). */
+    /* Waited long enough: the phone did not send every part (for example
+     * there is no album). */
     if (pending) publish_pending_locked(ac);
     if (ac->metaMutex) xSemaphoreGive(ac->metaMutex);
     if (pending) notify_metadata(ac);
 }
 
+/* One part of the track info (title, artist or album) arrived. Once all
+ * three are in, they become the current track info. */
 static void on_avrcp_meta(avrcp_controller_t *ac, uint8_t attr_id, const uint8_t *val, uint8_t len)
 {
     char buf[81] = "";
@@ -133,6 +156,7 @@ static void on_avrcp_meta(avrcp_controller_t *ac, uint8_t attr_id, const uint8_t
     }
 }
 
+/* Tells the phone to switch shuffle on or off. */
 static void send_shuffle(avrcp_controller_t *ac, bool on)
 {
     esp_err_t ret = esp_avrc_ct_send_set_player_value_cmd(next_txn_label(ac),
@@ -140,7 +164,10 @@ static void send_shuffle(avrcp_controller_t *ac, bool on)
     ESP_LOGI(TAG, "Shuffle %s: %s", on ? "on" : "off", esp_err_to_name(ret));
 }
 
-/* Zadanie worker przetwarzajace komendy passthrough z kolejki */
+/* Background task that sends the queued button presses one by one. Each
+ * press is sent as "button down", then "button up" 50 ms later, with at
+ * least 100 ms between presses, because some phones miss presses that come
+ * too fast. */
 static void avrcp_cmd_worker(void *arg)
 {
     avrcp_controller_t *ac = (avrcp_controller_t *)arg;
@@ -174,7 +201,9 @@ static void avrcp_cmd_worker(void *arg)
     }
 }
 
-/* Glowny callback zdarzen AVRCP CT (polaczenie, metadane, powiadomienia) */
+/* Called by Bluetooth for remote-control events: connected or
+ * disconnected, what the phone supports, track info, and "something
+ * changed" notices (new track, play/pause). */
 static void avrcp_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *param)
 {
     avrcp_controller_t *ac = s_instance;
@@ -199,13 +228,16 @@ static void avrcp_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *pa
         if (param->rmt_feats.feat_mask & ESP_AVRC_FEAT_META_DATA) {
             esp_avrc_ct_send_get_rn_capabilities_cmd(next_txn_label(ac));
             request_metadata_impl(ac);
-            /* A phone that reconnects gets the radio's RND state again. */
+            /* A phone that reconnects gets the radio's random setting
+             * again. */
             int8_t want = __atomic_load_n(&ac->shuffle_wanted, __ATOMIC_RELAXED);
             if (want >= 0) send_shuffle(ac, want != 0);
         }
         ESP_LOGI(TAG, "AVRCP Remote features received");
         break;
     case ESP_AVRC_CT_GET_RN_CAPABILITIES_RSP_EVT: {
+        /* Ask the phone to tell us when the track changes and when music
+         * starts or pauses. */
         esp_avrc_rn_evt_cap_mask_t evt_mask = param->get_rn_caps_rsp.evt_set;
         if (esp_avrc_rn_evt_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_TEST, &evt_mask, ESP_AVRC_RN_TRACK_CHANGE)) {
             esp_avrc_ct_send_register_notification_cmd(next_txn_label(ac), ESP_AVRC_RN_TRACK_CHANGE, 0);
@@ -223,6 +255,8 @@ static void avrcp_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *pa
         break;
     }
     case ESP_AVRC_CT_CHANGE_NOTIFY_EVT:
+        /* Each notice is sent only once, so we ask for the next one right
+         * after it arrives. */
         if (param->change_ntf.event_id == ESP_AVRC_RN_TRACK_CHANGE) {
             request_metadata_impl(ac);
             esp_avrc_ct_send_register_notification_cmd(next_txn_label(ac), ESP_AVRC_RN_TRACK_CHANGE, 0);
@@ -250,7 +284,7 @@ static void avrcp_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *pa
     }
 }
 
-/* Konstruktor kontrolera AVRCP - alokuje strukture */
+/* Creates the remote control. Returns NULL if there is not enough memory. */
 avrcp_controller_t *avrcp_controller_create(void)
 {
     avrcp_controller_t *ac = calloc(1, sizeof(avrcp_controller_t));
@@ -274,7 +308,8 @@ void avrcp_controller_destroy(avrcp_controller_t *ac)
     free(ac);
 }
 
-/* Inicjalizuje kontroler AVRCP: timer metadanych, kolejke komend i zadanie worker */
+/* Prepares the track info timer, the button press queue and the task that
+ * sends the presses. */
 esp_err_t avrcp_controller_init(avrcp_controller_t *ac)
 {
     if (!ac) return ESP_ERR_INVALID_ARG;
@@ -283,14 +318,17 @@ esp_err_t avrcp_controller_init(avrcp_controller_t *ac)
     ac->cmd_queue = xQueueCreate(AVRCP_CMD_QUEUE_LEN, sizeof(avrcp_cmd_t));
     if (!ac->cmd_queue) return ESP_ERR_NO_MEM;
 
-    /* Kept at 5 (above CLI/SPP, below the T1 audio task at 10): AVRCP
-     * command pacing is BT-adjacent but must not starve ibus_task. */
+    /* Priority 5: above the command consoles, below the audio task (10)
+     * and the car loop (6), so sending button presses can never hold up
+     * the car side. */
     BaseType_t ok = xTaskCreate(avrcp_cmd_worker, "avrcp_cmd", 3072, ac, 5, &ac->worker_task);
     if (ok != pdPASS) return ESP_ERR_NO_MEM;
 
     return ESP_OK;
 }
 
+/* Queues a button press. Waits at most 200 ms if the queue is full, then
+ * drops the press. */
 void avrcp_controller_send_passthrough(avrcp_controller_t *ac, uint8_t cmd)
 {
     if (!ac || !ac->cmd_queue) return;
@@ -300,11 +338,14 @@ void avrcp_controller_send_passthrough(avrcp_controller_t *ac, uint8_t cmd)
     }
 }
 
+/* Asks the phone again for the track info. */
 void avrcp_controller_request_metadata(avrcp_controller_t *ac)
 {
     if (ac) request_metadata_impl(ac);
 }
 
+/* Remembers the wanted shuffle setting and sends it now if a phone is
+ * connected (otherwise when one connects). */
 void avrcp_controller_set_shuffle(avrcp_controller_t *ac, bool on)
 {
     if (!ac) return;
@@ -316,13 +357,15 @@ void avrcp_controller_set_shuffle(avrcp_controller_t *ac, bool on)
     }
 }
 
+/* Direct access to the track info (see the warning in the header). */
 const orangebus_metadata_t *avrcp_controller_get_metadata(const avrcp_controller_t *ac)
 {
     return ac ? &ac->metadata : NULL;
 }
 
-/* Snapshot copy under the metadata mutex: use this from non-BTC tasks
- * (e.g. ibus_task) instead of strcmp on the live pointer (CODE_REVIEW 1.6). */
+/* Copies the track info while holding the lock, so the copy is never half
+ * old and half new. Other tasks (such as the car loop) should use this
+ * rather than reading the info directly. */
 void avrcp_controller_copy_metadata(const avrcp_controller_t *ac, orangebus_metadata_t *out)
 {
     if (!ac || !out) return;
@@ -332,24 +375,26 @@ void avrcp_controller_copy_metadata(const avrcp_controller_t *ac, orangebus_meta
     if (mut->metaMutex) xSemaphoreGive(mut->metaMutex);
 }
 
+/* Old way to report play/pause; use avrcp_controller_set_a2dp_sink. */
 void avrcp_controller_set_a2dp_state_ref(avrcp_controller_t *ac, orangebus_a2dp_state_t *ref)
 {
     if (ac) ac->a2dp_state_ref = ref;
 }
 
-/* Preferred wiring: pass the sink object so play-status updates go through
- * the locked a2dp_sink_set_state() setter instead of a raw pointer. */
+/* The preferred way to report play/pause: through the music link's own
+ * a2dp_sink_set_state(), which is safe to call from any task. */
 void avrcp_controller_set_a2dp_sink(avrcp_controller_t *ac, struct a2dp_sink_t *sink)
 {
     if (ac) ac->a2dp_sink = sink;
 }
 
+/* Returns what was given to avrcp_controller_set_a2dp_state_ref. */
 orangebus_a2dp_state_t *avrcp_controller_get_a2dp_state_ref(avrcp_controller_t *ac)
 {
     return ac ? ac->a2dp_state_ref : NULL;
 }
 
-/* Rejestruje callback AVRCP CT w stosie Bluetooth i inicjalizuje profil */
+/* Connects the remote control to Bluetooth. */
 esp_err_t avrcp_controller_register_callbacks(avrcp_controller_t *ac)
 {
     if (!ac) return ESP_ERR_INVALID_ARG;

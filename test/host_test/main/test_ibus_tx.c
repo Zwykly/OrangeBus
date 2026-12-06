@@ -1,5 +1,10 @@
-/* I-BUS transmit side: frame building, checksums, fixed message layouts and
- * the echo check that resends a frame once when its echo never came back. */
+/* Tests for sending I-BUS messages: building them, the check byte, the
+ * exact layout of fixed messages, and sending a message once more if it
+ * was not heard back on the bus (which means it was lost).
+ *
+ * Some example messages come from the documentation of BlueBus by Ted Salmon
+ * (https://github.com/tedsalmon/BlueBus). Copyright 2018 Ted Salmon, BlueBus
+ * License - see THIRD_PARTY_NOTICES.md. */
 #include "test_support.h"
 #include "unity_fixture.h"
 
@@ -22,14 +27,15 @@ static ibus_t *new_bus(void)
 {
     ibus_t *ibus = ibus_create(NULL);
     ibus_init(ibus);
-    /* Start well past boot so listen-before-talk sees an idle bus. */
+    /* Start well after power-up, so the bus counts as quiet and we may send
+     * (we always wait for a quiet bus before sending). */
     test_set_ms(1000);
     return ibus;
 }
 
 TEST(ibus_tx, crc_matches_known_frames)
 {
-    /* Frames captured from real cars / BlueBus documentation. */
+    /* Messages recorded in real cars, or taken from BlueBus's documentation. */
     const uint8_t ignReq[] = {0x18, 0x03, 0x80, 0x10};
     const uint8_t radPing[] = {0x68, 0x03, 0x18, 0x01};
     const uint8_t cdcAnnounce[] = {0x18, 0x04, 0xFF, 0x02, 0x01};
@@ -147,8 +153,8 @@ TEST(ibus_tx, stale_frame_is_not_resent)
 {
     ibus_t *ibus = new_bus();
     ibus_send_ike_ignition_request(ibus);
-    /* ibus_task did not run for over a second (e.g. debug output): the frame
-     * is too old to resend. */
+    /* The car loop did not run for over a second (for example because of
+     * lots of debug output): the message is too old to send again. */
     test_advance_ms(1500);
     ibus_process(ibus);
     TEST_ASSERT_EQUAL_INT(1, test_tx_count());
@@ -159,7 +165,8 @@ TEST(ibus_tx, burst_of_frames_all_matched)
 {
     ibus_t *ibus = new_bus();
     test_uart_set_loopback(true);
-    /* A BMBT dashboard update is about 7 frames before ibus_task reads RX. */
+    /* A full screen update on the BMBT display is about 7 messages sent
+     * before the car loop gets to read the bus again. */
     for (int i = 0; i < 7; i++) {
         char text[8];
         snprintf(text, sizeof(text), "Line %d", i);

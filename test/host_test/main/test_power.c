@@ -1,5 +1,6 @@
-/* Power manager: switch off after 61 s without an I-BUS byte by pulling the
- * transceiver's EN and TXD low together, retry every 2 s, cancel on traffic. */
+/* Tests for the power manager: switch off after 61 s without any I-BUS
+ * activity (by pulling the line driver's EN and TXD pins low together),
+ * try again every 2 s, and stay on if the car wakes the bus. */
 #include <stdlib.h>
 
 #include "test_support.h"
@@ -47,7 +48,7 @@ static void free_rig(rig_t *r)
     ibus_destroy(r->ibus);
 }
 
-/* ibus_task calls the power manager every 100 ms. */
+/* The car loop runs the power manager every 100 ms. */
 static void run_until(rig_t *r, uint32_t ms)
 {
     while (test_ms() < ms) {

@@ -1,3 +1,9 @@
+/*
+ * Wired serial console: single-key commands typed on a computer connected
+ * by USB, for testing on the bench. The list of keys is printed at
+ * start-up (see app_run).
+ */
+
 #include "cli.h"
 #include <stdlib.h>
 #include "audio_output.h"
@@ -28,14 +34,22 @@ struct cli_t {
     cdc_t *cdc;
     tel_t *tel;
     ibus_config_t *config;
-    volatile bool *uiModeChanged;   /* tells ibus_task to re-activate the UI */
+    volatile bool *uiModeChanged;   /* tells the car loop to switch to the newly chosen display */
     power_manager_t *power;
 };
 
-/* Zadanie czytajace pojedyncze znaki z stdin i wywolujace komendy.
- * Komendy jednoliterowe: +/- glosnosc, m mute, p/s play/pause,
- * n/b next/prev, a/r/d HFP, v/V voice, h status, e/E EQ, i/I IBUS,
- * u/U/c/C konfiguracja UI/autoplay/komfort, P/z zasilanie, x sniffer CDC */
+/* Background task that reads one key at a time from the console and runs
+ * the matching command:
+ *   + / -  volume up/down        m  mute
+ *   p / s  play / pause          n / b  next / previous track
+ *   a / r / d  answer / reject / redial a call
+ *   v / V  voice assistant (through the music link / through hands-free)
+ *   h or ?  status               e / E  equalizer on/off / show bands
+ *   i / I  I-BUS debug mode / I-BUS status
+ *   u / U  settings: next display type / autoplay on/off
+ *   c / C  comfort settings: turn signal flash / locks and mirrors
+ *   P / z  power status / switch off now
+ *   x  bus logger                M  music-only mode */
 static void serial_cmd_task(void *arg)
 {
     cli_t *cli = (cli_t *)arg;
@@ -48,7 +62,7 @@ static void serial_cmd_task(void *arg)
         }
         char c = buf[0];
         switch (c) {
-        /* --- Kontrola glosnosci --- */
+        /* --- Volume --- */
         case '+':
             audio_output_adjust_volume(cli->audio, 5);
             ESP_LOGI(TAG, "Vol: %d%%", audio_output_get_volume(cli->audio));
@@ -61,7 +75,7 @@ static void serial_cmd_task(void *arg)
             audio_output_toggle_mute(cli->audio);
             ESP_LOGI(TAG, "%s", audio_output_is_muted(cli->audio) ? "MUTED" : "UNMUTED");
             break;
-        /* --- Odtwarzanie A2DP/AVRCP --- */
+        /* --- Music playback --- */
         case 'p':
             if (a2dp_sink_get_state(cli->a2dp) >= ORANGEBUS_A2DP_CONNECTED) {
                 avrcp_controller_send_passthrough(cli->avrcp, ESP_AVRC_PT_CMD_PLAY);
@@ -82,7 +96,7 @@ static void serial_cmd_task(void *arg)
             avrcp_controller_send_passthrough(cli->avrcp, ESP_AVRC_PT_CMD_BACKWARD);
             ESP_LOGI(TAG, "CMD: Previous track");
             break;
-        /* --- HFP (telefon) --- */
+        /* --- Phone calls --- */
         case 'a':
             if (hfp_client_get_state(cli->hfp) == ORANGEBUS_HFP_INCOMING) {
                 hfp_client_answer(cli->hfp);
@@ -118,7 +132,7 @@ static void serial_cmd_task(void *arg)
                          hfp_client_is_vra_active(cli->hfp) ? "OFF" : "ON");
             }
             break;
-        /* --- Status systemu --- */
+        /* --- Status --- */
         case 'h':
         case '?':
             ESP_LOGI(TAG, "=== Status ===");
@@ -149,7 +163,7 @@ static void serial_cmd_task(void *arg)
             ESP_LOGI(TAG, "       u/U UI mode/autoplay, c/C comfort");
             ESP_LOGI(TAG, "       M media-only (phone mic), P power status, z force power-off");
             break;
-        /* --- EQ (korektor) --- */
+        /* --- Equalizer --- */
         case 'e':
             eq_processor_set_enabled(cli->eq, !eq_processor_is_enabled(cli->eq));
             ESP_LOGI(TAG, "EQ: %s", eq_processor_is_enabled(cli->eq) ? "ON" : "OFF");
@@ -163,14 +177,14 @@ static void serial_cmd_task(void *arg)
                 }
             }
             break;
-        /* --- I-BUS debug i status --- */
+        /* --- I-BUS debug and status --- */
         case 'i':
             if (cli->ibus) {
                 ibus_set_debug_mode(cli->ibus, !ibus_is_debug_mode(cli->ibus));
                 ESP_LOGI(TAG, "IBUS Debug: %s", ibus_is_debug_mode(cli->ibus) ? "ON" : "OFF");
             }
             break;
-        case 'x':   /* CDC bus sniffer (persisted) */
+        case 'x':   /* bus logger on/off (saved) */
             if (cli->config) {
                 uint8_t on = ibus_config_get(cli->config, "ibus_sniff") ? 0 : 1;
                 ibus_config_set(cli->config, "ibus_sniff", on);
@@ -209,7 +223,7 @@ static void serial_cmd_task(void *arg)
                          ibus_config_get(cli->config, "comfort_mirrors"));
             }
             break;
-        /* --- Konfiguracja: UI / autoplay / komfort --- */
+        /* --- Settings: display type / autoplay / comfort features --- */
         case 'u':
             if (cli->config) {
                 uint8_t modes[] = {ORANGEBUS_UI_MODE_CD53, ORANGEBUS_UI_MODE_BMBT, ORANGEBUS_UI_MODE_MID, ORANGEBUS_UI_MODE_MIR};
@@ -255,15 +269,16 @@ static void serial_cmd_task(void *arg)
                     locks ? "ON" : "OFF", mirrors ? "ON" : "OFF");
             }
             break;
-        /* --- Zasilanie (power gating) --- */
+        /* --- Power --- */
         case 'P':
             power_manager_print_status(cli->power);
             break;
-        case 'z':   /* force a power-off attempt now (bypasses the policy) */
+        case 'z':   /* try to switch off now, whatever the bus is doing */
             ESP_LOGW(TAG, "Forcing power-off attempt");
             power_manager_request_off(cli->power);
             break;
-        /* --- Media-only: no HFP, calls/assistant on the phone's mic (persisted) --- */
+        /* --- Music-only mode: no hands-free; calls and the voice assistant
+         *     use the phone's own microphone (saved) --- */
         case 'M':
             if (cli->config) {
                 uint8_t on = ibus_config_get(cli->config, "media_only") ? 0 : 1;
@@ -278,7 +293,8 @@ static void serial_cmd_task(void *arg)
     }
 }
 
-/* Konstruktor CLI - wstrzykuje referencje do wszystkich modulow */
+/* Creates the console, with access to every part it can control. Returns
+ * NULL if there is not enough memory. */
 cli_t *cli_create(audio_output_t *audio, avrcp_controller_t *avrcp, a2dp_sink_t *a2dp, hfp_client_t *hfp, eq_processor_t *eq, ibus_t *ibus, cdc_t *cdc, tel_t *tel, ibus_config_t *config,
                   volatile bool *uiModeChanged, power_manager_t *power)
 {
@@ -303,8 +319,8 @@ void cli_destroy(cli_t *cli)
     if (cli) free(cli);
 }
 
-/* Uruchamia zadanie CLI do obslugi komend z portu szeregowego.
- * Lower priority than ibus_task so CLI parsing never delays radio polls. */
+/* Starts the console task. It runs at a lower priority than the car loop,
+ * so typing a command can never make us answer the radio late. */
 void cli_start(cli_t *cli)
 {
     if (!cli) return;

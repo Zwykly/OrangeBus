@@ -1,3 +1,14 @@
+/*
+ * Equalizer: five adjustable tone bands (bass to treble) applied to the
+ * music. Each band boosts or cuts the sound around one frequency.
+ *
+ * Settings can be changed at any time from the debug app or the console.
+ * The change is not applied in one jump (which would click or thump);
+ * instead the bands slide to the new values over about 10 ms. When every
+ * band is flat (0 dB) or the equalizer is off, the music passes through
+ * untouched and no processing time is used.
+ */
+
 #include "eq_processor.h"
 #include <stdlib.h>
 #include <string.h>
@@ -9,28 +20,37 @@
 #include "nvs.h"
 
 #define TAG "EQ"
-#define NVS_NAMESPACE "eq_preset"
+#define NVS_NAMESPACE "eq_preset"   /* flash storage area for named presets */
 
-/* Parameter smoothing: live filter parameters glide towards the target in
- * sub-blocks of EQ_SUBBLOCK_FRAMES, moving EQ_SMOOTH_COEF of the remaining
- * distance each step (~10 ms time constant at 44.1 kHz). Coefficients are
- * recomputed per sub-block only while a band is still moving. */
+/* Smooth changes: the music is handled in small slices of
+ * EQ_SUBBLOCK_FRAMES samples. Before each slice, every band moves
+ * EQ_SMOOTH_COEF (7 %) of the remaining way towards its new setting, so a
+ * change is mostly done after about 10 ms. Once a band is within the
+ * EQ_EPS_* distance of its target it snaps to it and stops moving. The
+ * band's filter is only recalculated while it is still moving. */
 #define EQ_SUBBLOCK_FRAMES   32
 #define EQ_SMOOTH_COEF       0.07f
 #define EQ_EPS_GAIN_DB       0.01f
 #define EQ_EPS_LOG_FREQ      0.0005f
 #define EQ_EPS_Q             0.001f
 
-/* After gliding back to flat, keep filtering this long so the filter
- * history settles before bypassing (avoids a step at the switch-over). */
+/* After sliding back to flat, keep the equalizer running for this many
+ * more samples (0.1 s) before switching it out, so the last traces of the
+ * old setting have died away and switching out makes no audible step. */
 #define EQ_BYPASS_HOLD_FRAMES 4410
 
+/* Allowed range of each band setting. Frequency in Hz; Q is the width of
+ * the band (small = wide, large = narrow); gain in dB (+ boost, - cut). */
 #define EQ_FREQ_MIN   20.0f
-#define EQ_FREQ_MAX_RATIO 0.45f   /* of sample rate, stay clear of Nyquist */
+#define EQ_FREQ_MAX_RATIO 0.45f   /* highest band frequency, as a share of the sample rate.
+                                   * Digital sound cannot hold frequencies above half the
+                                   * sample rate, and a band placed too close to that
+                                   * limit would misbehave. */
 #define EQ_Q_MIN      0.1f
 #define EQ_Q_MAX      10.0f
 #define EQ_GAIN_MAX_DB 24.0f
 
+/* Starting bands (frequency, width, gain): all flat. */
 static const eq_band_params_t default_bands[EQ_BANDS] = {
     {60.0f,   1.0f, 0.0f},
     {250.0f,  1.0f, 0.0f},
@@ -39,15 +59,20 @@ static const eq_band_params_t default_bands[EQ_BANDS] = {
     {12000.0f, 1.0f, 0.0f},
 };
 
+/* The five numbers that define one band's filter, worked out from its
+ * frequency, width and gain. */
 typedef struct {
     float b0, b1, b2, a1, a2;
 } eq_coeff_t;
 
+/* The filter's memory of the last two samples in and out (one per channel). */
 typedef struct {
     float x1, x2, y1, y2;
 } eq_state_t;
 
-/* Live (audio-task owned) band: current smoothed parameters + filter. */
+/* One band as it is being played right now (used only by the sound task):
+ * its current, possibly still sliding, settings and its filter. The
+ * frequency is kept as a logarithm so it slides evenly across octaves. */
 typedef struct {
     float log_freq;
     float q;
@@ -57,6 +82,7 @@ typedef struct {
     eq_state_t state_r;
 } eq_band_t;
 
+/* Where one band is sliding to. */
 typedef struct {
     float log_freq;
     float q;
@@ -64,26 +90,29 @@ typedef struct {
 } eq_dest_t;
 
 struct eq_processor_t {
-    /* Control side: written by SPP/CLI under `lock`. */
+    /* Settings side: changed by the debug app or console, always under
+     * `lock`. */
     portMUX_TYPE lock;
-    eq_band_params_t target[EQ_BANDS];
-    bool enabled;
-    bool flat;
-    volatile uint32_t target_gen;
+    eq_band_params_t target[EQ_BANDS];  /* the bands as the user set them */
+    bool enabled;                       /* equalizer switched on */
+    bool flat;                          /* every band is at 0 dB */
+    volatile uint32_t target_gen;       /* goes up by one with every change */
 
-    /* Audio side: touched only by the audio task. */
-    eq_band_t bands[EQ_BANDS];
-    eq_dest_t dest[EQ_BANDS];
-    uint32_t seen_gen;
-    bool dest_flat;
-    bool active;
-    bool ramping;
-    uint32_t hold_frames;
+    /* Sound side: used only by the sound task. */
+    eq_band_t bands[EQ_BANDS];          /* the bands as they sound right now */
+    eq_dest_t dest[EQ_BANDS];           /* where they are sliding to */
+    uint32_t seen_gen;                  /* the last change the sound side picked up */
+    bool dest_flat;                     /* sliding towards flat (or off) */
+    bool active;                        /* false = music passes through untouched */
+    bool ramping;                       /* some band is still sliding */
+    uint32_t hold_frames;               /* samples played flat so far, before switching out */
 
     uint32_t sample_rate;
 };
 
-/* Peaking EQ biquad coefficients (RBJ Audio EQ Cookbook). */
+/* Works out the filter numbers for one band that boosts or cuts around
+ * `freq`. The formulas are the standard ones from Robert Bristow-Johnson's
+ * "Audio EQ Cookbook" (peaking EQ). */
 static void calc_biquad_peaking(eq_coeff_t *c, float freq, float q, float gain_db, uint32_t sr)
 {
     float w0 = 2.0f * (float)M_PI * freq / (float)sr;
@@ -100,21 +129,25 @@ static void calc_biquad_peaking(eq_coeff_t *c, float freq, float q, float gain_d
     c->a2 = (1.0f - alpha / A) / a0;
 }
 
+/* Recalculates one band's filter from its current settings. */
 static void update_band_coeff(eq_band_t *band, uint32_t sr)
 {
-    /* Bands were validated at the rate in force then; keep them below
-     * Nyquist if the stream later drops to a lower rate. */
+    /* The band frequency was checked against the sample rate in use when it
+     * was set. If the phone later switches to a lower sample rate, keep the
+     * band below the new limit. */
     float freq = expf(band->log_freq);
     float maxFreq = EQ_FREQ_MAX_RATIO * (float)sr;
     if (freq > maxFreq) freq = maxFreq;
     calc_biquad_peaking(&band->coeff, freq, band->q, band->gain_db, sr);
 }
 
+/* True if a gain is 0 dB (allowing for tiny rounding errors). */
 static bool gain_is_flat(float g)
 {
     return g <= 0.001f && g >= -0.001f;
 }
 
+/* True if every band is at 0 dB. */
 static bool params_flat(const eq_band_params_t *p)
 {
     for (int i = 0; i < EQ_BANDS; i++) {
@@ -123,6 +156,7 @@ static bool params_flat(const eq_band_params_t *p)
     return true;
 }
 
+/* Keeps v between lo and hi. */
 static float clampf(float v, float lo, float hi)
 {
     if (v < lo) return lo;
@@ -130,8 +164,10 @@ static float clampf(float v, float lo, float hi)
     return v;
 }
 
-/* Reject NaN/inf and clamp to a range where the biquad stays well-behaved
- * (e.g. freq above Nyquist would produce a garbage, unstable filter). */
+/* Checks a band setting: rejects values that are not real numbers, and
+ * pulls the rest into the allowed range, where the filter is known to
+ * behave. (For example, a frequency above half the sample rate would give
+ * a broken filter that produces loud noise.) */
 static bool sanitize_params(eq_band_params_t *p, uint32_t sr)
 {
     if (!isfinite(p->freq) || !isfinite(p->q) || !isfinite(p->gain_db)) return false;
@@ -141,6 +177,7 @@ static bool sanitize_params(eq_band_params_t *p, uint32_t sr)
     return true;
 }
 
+/* Clears a filter's memory (as if it had only heard silence). */
 static void reset_state(eq_state_t *s)
 {
     s->x1 = 0.0f;
@@ -149,6 +186,7 @@ static void reset_state(eq_state_t *s)
     s->y2 = 0.0f;
 }
 
+/* Runs one sample through one band's filter. */
 static inline float biquad_process(const eq_coeff_t *c, eq_state_t *s, float x)
 {
     float y = c->b0 * x + c->b1 * s->x1 + c->b2 * s->x2
@@ -160,13 +198,16 @@ static inline float biquad_process(const eq_coeff_t *c, eq_state_t *s, float x)
     return y;
 }
 
-/* Publish a control-side change to the audio task. Caller holds the lock. */
+/* Marks the settings as changed, so the sound task picks them up with its
+ * next piece of music. The caller must hold the lock. */
 static void publish_locked(eq_processor_t *eq)
 {
     eq->flat = params_flat(eq->target);
     eq->target_gen++;
 }
 
+/* Creates the equalizer: on, all bands flat. Returns NULL if there is not
+ * enough memory. */
 eq_processor_t *eq_processor_create(void)
 {
     eq_processor_t *eq = calloc(1, sizeof(eq_processor_t));
@@ -184,6 +225,7 @@ void eq_processor_destroy(eq_processor_t *eq)
     if (eq) free(eq);
 }
 
+/* Resets the equalizer to its starting bands for the given sample rate. */
 esp_err_t eq_processor_init(eq_processor_t *eq, uint32_t sample_rate)
 {
     if (!eq) return ESP_ERR_INVALID_ARG;
@@ -195,8 +237,8 @@ esp_err_t eq_processor_init(eq_processor_t *eq, uint32_t sample_rate)
     publish_locked(eq);
     taskEXIT_CRITICAL(&eq->lock);
 
-    /* Live side starts bypassed with clean filters; the first processed
-     * block picks up the target and glides in from flat. */
+    /* The sound side starts switched out with cleared filters. The first
+     * piece of music picks up the settings and slides in from flat. */
     eq->active = false;
     eq->ramping = false;
     eq->seen_gen = eq->target_gen - 1;
@@ -206,6 +248,7 @@ esp_err_t eq_processor_init(eq_processor_t *eq, uint32_t sample_rate)
     return ESP_OK;
 }
 
+/* Changes one band. Invalid values are ignored. */
 void eq_processor_set_band(eq_processor_t *eq, int index, float freq, float q, float gain_db)
 {
     if (!eq || index < 0 || index >= EQ_BANDS) return;
@@ -220,12 +263,14 @@ void eq_processor_set_band(eq_processor_t *eq, int index, float freq, float q, f
     taskEXIT_CRITICAL(&eq->lock);
 }
 
+/* The settings of one band (as set by the user). */
 const eq_band_params_t *eq_processor_get_band(const eq_processor_t *eq, int index)
 {
     if (!eq || index < 0 || index >= EQ_BANDS) return NULL;
     return &eq->target[index];
 }
 
+/* Switches the equalizer on or off (smoothly). */
 void eq_processor_set_enabled(eq_processor_t *eq, bool enabled)
 {
     if (!eq) return;
@@ -245,7 +290,8 @@ bool eq_processor_is_flat(const eq_processor_t *eq)
     return eq ? eq->flat : true;
 }
 
-/* Audio task: take a snapshot of the latest target if it changed. */
+/* Sound task: if the settings changed, copy them and start sliding the
+ * bands towards them. */
 static void sync_targets(eq_processor_t *eq)
 {
     if (eq->seen_gen == eq->target_gen) return;
@@ -258,7 +304,7 @@ static void sync_targets(eq_processor_t *eq)
     eq->seen_gen = eq->target_gen;
     taskEXIT_CRITICAL(&eq->lock);
 
-    /* Disabled == glide every band to 0 dB, then bypass. */
+    /* Switching off means: slide every band to 0 dB, then switch out. */
     bool flat = true;
     for (int i = 0; i < EQ_BANDS; i++) {
         eq->dest[i].log_freq = logf(snap[i].freq);
@@ -270,9 +316,9 @@ static void sync_targets(eq_processor_t *eq)
 
     if (!eq->active) {
         if (flat) return;
-        /* Enter from bypass: start at 0 dB with zeroed history. A 0 dB
-         * peaking biquad with zero state is an exact identity, so the
-         * switch-over itself is seamless; the gain then glides in. */
+        /* Switching in: start every band at 0 dB with a cleared filter.
+         * Such a filter leaves the sound exactly as it is, so switching in
+         * is inaudible; the new gain then slides in from there. */
         for (int i = 0; i < EQ_BANDS; i++) {
             eq_band_t *b = &eq->bands[i];
             b->log_freq = eq->dest[i].log_freq;
@@ -288,6 +334,8 @@ static void sync_targets(eq_processor_t *eq)
     eq->hold_frames = 0;
 }
 
+/* Moves *cur one step closer to target (snaps to it when within eps).
+ * Returns true if *cur changed. */
 static bool approach(float *cur, float target, float eps)
 {
     float d = target - *cur;
@@ -300,7 +348,8 @@ static bool approach(float *cur, float target, float eps)
     return true;
 }
 
-/* One smoothing step; returns false once every band has reached its target. */
+/* Moves every band one step closer to its new setting. Returns false once
+ * every band has arrived. */
 static bool ramp_step(eq_processor_t *eq)
 {
     bool moving = false;
@@ -319,6 +368,8 @@ static bool ramp_step(eq_processor_t *eq)
     return moving;
 }
 
+/* Runs a piece of stereo music through all five bands, left and right
+ * separately, and stops the result from going beyond full scale. */
 static void run_filters(eq_processor_t *eq, int16_t *samples, uint32_t frames)
 {
     for (uint32_t n = 0; n < frames; n++) {
@@ -338,6 +389,8 @@ static void run_filters(eq_processor_t *eq, int16_t *samples, uint32_t frames)
     }
 }
 
+/* Called when the phone's sample rate changes: recalculates the bands for
+ * the new rate. */
 void eq_processor_set_sample_rate(eq_processor_t *eq, uint32_t sample_rate)
 {
     if (!eq || sample_rate == 0 || sample_rate == eq->sample_rate) return;
@@ -353,6 +406,8 @@ void eq_processor_set_sample_rate(eq_processor_t *eq, uint32_t sample_rate)
     ESP_LOGI(TAG, "Sample rate: %luHz", (unsigned long)sample_rate);
 }
 
+/* Applies the equalizer to a piece of music, in place, slice by slice,
+ * moving the bands towards any new setting as it goes. */
 void eq_processor_process(eq_processor_t *eq, int16_t *samples, uint32_t frames)
 {
     if (!eq || !samples || frames == 0) return;
@@ -372,8 +427,9 @@ void eq_processor_process(eq_processor_t *eq, int16_t *samples, uint32_t frames)
         if (!eq->ramping && eq->dest_flat) {
             eq->hold_frames += n;
             if (eq->hold_frames >= EQ_BYPASS_HOLD_FRAMES) {
-                /* Every band is at exactly 0 dB and the history has
-                 * settled: output == input, safe to bypass. */
+                /* Every band is at exactly 0 dB and the old sound has
+                 * died away: the equalizer changes nothing any more, so
+                 * it can be switched out. */
                 eq->active = false;
                 eq_processor_reset(eq);
                 return;
@@ -382,6 +438,7 @@ void eq_processor_process(eq_processor_t *eq, int16_t *samples, uint32_t frames)
     }
 }
 
+/* Clears every filter's memory. */
 void eq_processor_reset(eq_processor_t *eq)
 {
     if (!eq) return;
@@ -391,12 +448,13 @@ void eq_processor_reset(eq_processor_t *eq)
     }
 }
 
+/* Saves the current bands in flash under a name. */
 esp_err_t eq_processor_save_preset(const eq_processor_t *eq, const char *name)
 {
     if (!eq || !name) return ESP_ERR_INVALID_ARG;
 
     float blob[EQ_BANDS * 3];
-    eq_processor_t *mut = (eq_processor_t *)eq;   /* lock only */
+    eq_processor_t *mut = (eq_processor_t *)eq;   /* only to take the lock; nothing is changed */
     taskENTER_CRITICAL(&mut->lock);
     for (int i = 0; i < EQ_BANDS; i++) {
         blob[i * 3 + 0] = eq->target[i].freq;
@@ -426,6 +484,8 @@ esp_err_t eq_processor_save_preset(const eq_processor_t *eq, const char *name)
     return ret;
 }
 
+/* Loads named bands from flash. If any band is invalid, nothing is
+ * changed. */
 esp_err_t eq_processor_load_preset(eq_processor_t *eq, const char *name)
 {
     if (!eq || !name) return ESP_ERR_INVALID_ARG;

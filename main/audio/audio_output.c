@@ -1,3 +1,10 @@
+/*
+ * Sound output: takes music or call sound from Bluetooth, runs it through
+ * the equalizer and the volume control, and sends it to the DAC (the chip
+ * that turns the digital sound into the signal the radio plays). During a
+ * call it also reads the microphone and hands that sound to the phone.
+ */
+
 #include "audio_output.h"
 #include <stdlib.h>
 #include <string.h>
@@ -14,42 +21,47 @@
 
 #define TAG "AUDIO_OUT"
 
-/* Dedicated audio pipeline (fixes 1.1 + 1.2):
- * BT callbacks only enqueue raw frames; DSP + I2S write happen here. */
-#define AUDIO_RINGBUF_BYTES (16 * 1024)
-#define AUDIO_SCRATCH_BYTES 4096
+/* Music sound has its own background task. Bluetooth only drops each
+ * received piece of sound into a waiting buffer and returns at once; the
+ * task does the equalizer, the volume and the sending to the DAC. This way
+ * slow sound work can never hold up (or crash) the Bluetooth side. */
+#define AUDIO_RINGBUF_BYTES (16 * 1024)   /* waiting buffer: about 90 ms of music */
+#define AUDIO_SCRATCH_BYTES 4096          /* biggest single piece of sound accepted */
 #define AUDIO_TASK_STACK 4096
 #define AUDIO_TASK_PRIO 10
-/* i2s_channel_write/read take MILLISECONDS in IDF v5+, not ticks. Passing
- * pdMS_TO_TICKS() here (HZ=100) shrank 50 ms to 5 ms - shorter than one
- * 240-frame DMA buffer at 44.1 kHz (5.4 ms) - so every write that found the
- * DMA full timed out and dropped the rest of the block (~7% of the audio). */
+/* How long a write to the DAC may wait for room, in milliseconds. (This
+ * value is in milliseconds, not in system ticks. An earlier version
+ * converted it to ticks by mistake, which made the wait 10 times shorter
+ * than the time the DAC needs to play one buffer, so about 7% of the music
+ * was lost.) */
 #define AUDIO_I2S_WRITE_TIMEOUT_MS 50
-#define AUDIO_SCO_IO_TIMEOUT_MS 20
+#define AUDIO_SCO_IO_TIMEOUT_MS 20        /* the same for call sound and the microphone */
 
+/* Everything the sound output keeps track of. */
 struct audio_output_t {
-i2s_chan_handle_t tx_handle;
-i2s_chan_handle_t rx_handle;
-SemaphoreHandle_t mutex;
-RingbufHandle_t a2dp_ring;
+i2s_chan_handle_t tx_handle;            /* sound going out to the DAC */
+i2s_chan_handle_t rx_handle;            /* microphone sound coming in (calls only) */
+SemaphoreHandle_t mutex;                /* lets only one task at a time use or change the DAC link */
+RingbufHandle_t a2dp_ring;              /* music waiting to be played */
 TaskHandle_t audio_task;
-int16_t *a2dp_scratch;
+int16_t *a2dp_scratch;                  /* work copy of the piece of music being played */
 size_t scratch_bytes;
 volatile bool task_running;
-_Atomic uint32_t processed_count;
-_Atomic uint32_t drop_count;
-uint32_t rate;
-uint32_t a2dp_rate;     /* rate the phone negotiated for A2DP (SBC) */
-bool is_a2dp_mode;
-bool initialized;
-uint8_t volume;
+_Atomic uint32_t processed_count;       /* pieces of music played (for status) */
+_Atomic uint32_t drop_count;            /* pieces of music lost (for status) */
+uint32_t rate;                          /* current sample rate (samples per second) */
+uint32_t a2dp_rate;     /* sample rate the phone chose for music */
+bool is_a2dp_mode;                      /* true = music, false = call */
+bool initialized;                       /* the DAC link is set up and running */
+uint8_t volume;                         /* 0-100 % */
 bool muted;
-int16_t sco_stereo_buf[480];
-eq_processor_t *eq;
+int16_t sco_stereo_buf[480];            /* call sound copied to both left and right */
+eq_processor_t *eq;                     /* equalizer (may be NULL) */
 };
 
-/* a2dp: stereo music output (TX only); otherwise call audio at 8/16 kHz with
- * the microphone RX channel. */
+/* (Re)starts the link to the DAC at the given sample rate. a2dp = true sets
+ * it up for stereo music (output only); false sets it up for a call (8 or
+ * 16 kHz) with the microphone input as well. Returns false on failure. */
 static bool i2s_configure(audio_output_t *ao, uint32_t rate, bool a2dp)
 {
     if (ao->mutex) xSemaphoreTake(ao->mutex, portMAX_DELAY);
@@ -150,6 +162,8 @@ static bool i2s_configure(audio_output_t *ao, uint32_t rate, bool a2dp)
     return true;
 }
 
+/* Creates the sound output (volume 70 %, music mode). Returns NULL if there
+ * is not enough memory. */
 audio_output_t *audio_output_create(void)
 {
     audio_output_t *ao = calloc(1, sizeof(audio_output_t));
@@ -168,6 +182,7 @@ audio_output_t *audio_output_create(void)
     return ao;
 }
 
+/* Stops the sound output and frees everything it used. */
 void audio_output_destroy(audio_output_t *ao)
 {
     if (!ao) return;
@@ -193,8 +208,10 @@ void audio_output_destroy(audio_output_t *ao)
     free(ao);
 }
 
-/* Dedicated audio task: owns EQ/volume DSP + blocking I2S write.
- * Never runs in BT stack context, so BTC stalls/WDT resets are avoided. */
+/* Background task that plays music: takes each waiting piece of sound,
+ * applies the equalizer and the volume, and sends it to the DAC. Because
+ * this happens here and not inside Bluetooth's own task, slow sound work
+ * cannot hold up Bluetooth or trigger the watchdog reset. */
 static void audio_out_task(void *arg)
 {
     audio_output_t *ao = (audio_output_t *)arg;
@@ -212,15 +229,17 @@ static void audio_out_task(void *arg)
         memcpy(ao->a2dp_scratch, item, frame_len);
         vRingbufferReturnItem(ao->a2dp_ring, item);
 
-        /* Snapshot config under the mutex, then release it for DSP:
-         * holding the mutex across EQ + write would stall BT event callbacks
-         * in i2s_configure (portMAX_DELAY) during mode switches. */
+        /* Read the current settings under the lock, then let it go while
+         * the sound is being worked on. Holding it the whole time would make
+         * Bluetooth wait when it switches between music and a call. */
         eq_processor_t *eq = NULL;
         uint8_t volume = 100;
         uint32_t rate = 0;
         if (ao->mutex) xSemaphoreTake(ao->mutex, portMAX_DELAY);
-        /* Re-check mode under the lock: I2S may have switched to SCO rates
-         * after the frame was enqueued (CODE_REVIEW 1.7). */
+        /* Check again that we are still in music mode: a call may have
+         * started (and switched the DAC to call settings) after this piece
+         * of music arrived. Music played at call settings sounds badly
+         * distorted. */
         bool ready = ao->initialized && ao->tx_handle != NULL && !ao->muted
             && ao->is_a2dp_mode;
         if (ready) {
@@ -234,9 +253,10 @@ static void audio_out_task(void *arg)
         int16_t *samples = ao->a2dp_scratch;
         uint32_t sample_count = frame_len / 2;
 
-        /* Always hand the block to the EQ: it bypasses internally when flat
-         * or disabled, and needs to see every block to glide parameter
-         * changes in/out smoothly instead of switching abruptly. */
+        /* Always pass the sound to the equalizer, even when it is off or
+         * flat: it then leaves the sound untouched, but it needs to see
+         * every piece to fade setting changes in and out smoothly instead
+         * of switching with a click. */
         if (eq) {
             eq_processor_set_sample_rate(eq, rate);
             eq_processor_process(eq, samples, sample_count / 2);
@@ -249,8 +269,9 @@ static void audio_out_task(void *arg)
             }
         }
 
-        /* Re-take only around the bounded I2S write so reconfiguration in
-         * i2s_configure waits at most one write timeout, not the DSP cost. */
+        /* Take the lock again only for the write to the DAC (which waits at
+         * most AUDIO_I2S_WRITE_TIMEOUT_MS), so a switch to call mode never
+         * waits longer than that. */
         size_t written = 0;
         esp_err_t ret;
         if (ao->mutex) xSemaphoreTake(ao->mutex, portMAX_DELAY);
@@ -268,8 +289,9 @@ static void audio_out_task(void *arg)
                      done, atomic_load(&ao->drop_count), frame_len);
         }
         if (ret != ESP_OK) {
-            /* At most one line per second (with the count) so a stalled I2S
-             * cannot flood the log - or, with LOG:ON, the Bluetooth link. */
+            /* Log at most one line per second (with a count of the ones
+             * skipped), so a stuck DAC cannot flood the log - or, with
+             * LOG:ON, the Bluetooth debug link. */
             static uint32_t suppressed = 0;
             static TickType_t lastLog = 0;
             static bool logged = false;
@@ -288,6 +310,7 @@ static void audio_out_task(void *arg)
     vTaskDelete(NULL);
 }
 
+/* Creates the music waiting buffer and starts the playing task (once). */
 static bool audio_pipeline_start(audio_output_t *ao)
 {
     if (!ao || ao->audio_task) return true;
@@ -310,6 +333,8 @@ static bool audio_pipeline_start(audio_output_t *ao)
     return true;
 }
 
+/* Sets up the DAC link at the given sample rate (above 16 kHz means music,
+ * otherwise a call) and starts the playing task. */
 esp_err_t audio_output_init(audio_output_t *ao, uint32_t rate)
 {
     if (!ao) return ESP_ERR_INVALID_ARG;
@@ -319,11 +344,13 @@ esp_err_t audio_output_init(audio_output_t *ao, uint32_t rate)
     return ESP_OK;
 }
 
+/* Connects the equalizer that music passes through. */
 void audio_output_set_eq(audio_output_t *ao, eq_processor_t *eq)
 {
     if (ao) ao->eq = eq;
 }
 
+/* Switches to music mode (for example after a call ends). */
 void audio_output_switch_a2dp(audio_output_t *ao)
 {
     if (!ao) return;
@@ -333,7 +360,8 @@ void audio_output_switch_a2dp(audio_output_t *ao)
     }
 }
 
-/* SBC sampling-frequency bits -> Hz (0 = not SBC / unknown). */
+/* Turns the phone's sample rate code (for the standard SBC music format)
+ * into samples per second. 0 = not understood. */
 static uint32_t sbc_rate_hz(uint8_t sampFreq)
 {
     if (sampFreq & ESP_A2D_SBC_CIE_SF_48K) return 48000;
@@ -343,6 +371,8 @@ static uint32_t sbc_rate_hz(uint8_t sampFreq)
     return 0;
 }
 
+/* Called when the phone tells us which music format and sample rate it
+ * will send. */
 void audio_output_set_a2dp_codec(audio_output_t *ao, uint8_t codecType, uint8_t sbcSampFreq)
 {
     if (!ao) return;
@@ -354,18 +384,21 @@ void audio_output_set_a2dp_codec(audio_output_t *ao, uint8_t codecType, uint8_t 
     }
     ESP_LOGI(TAG, "A2DP codec: SBC %lu Hz", (unsigned long)rate);
     ao->a2dp_rate = rate;
-    /* Already streaming music at another rate: follow at once. During a call
-     * the next switch back to A2DP picks the new rate up. */
+    /* If music is already playing at another rate, switch right away.
+     * During a call, the new rate is used when the call ends. */
     if (ao->is_a2dp_mode && ao->initialized && ao->rate != rate) {
         i2s_configure(ao, rate, true);
     }
 }
 
+/* Current sample rate (samples per second). */
 uint32_t audio_output_get_rate(const audio_output_t *ao)
 {
     return ao ? ao->rate : 0;
 }
 
+/* Switches to call mode: 16 kHz for wide-band (better quality) calls, 8 kHz
+ * for normal ones. */
 void audio_output_switch_sco(audio_output_t *ao, bool msbc)
 {
     if (!ao) return;
@@ -374,6 +407,7 @@ void audio_output_switch_sco(audio_output_t *ao, bool msbc)
     i2s_configure(ao, rate, false);
 }
 
+/* Sets the volume, 0-100 %. */
 void audio_output_set_volume(audio_output_t *ao, uint8_t vol)
 {
     if (!ao) return;
@@ -381,6 +415,7 @@ void audio_output_set_volume(audio_output_t *ao, uint8_t vol)
     ao->volume = vol;
 }
 
+/* Raises or lowers the volume by delta %, staying within 0-100 %. */
 void audio_output_adjust_volume(audio_output_t *ao, int8_t delta)
 {
     if (!ao) return;
@@ -390,11 +425,13 @@ void audio_output_adjust_volume(audio_output_t *ao, int8_t delta)
     ao->volume = (uint8_t)v;
 }
 
+/* Mutes or unmutes the sound. */
 void audio_output_set_mute(audio_output_t *ao, bool mute)
 {
     if (ao) ao->muted = mute;
 }
 
+/* Mutes if the sound is on, unmutes if it is muted. */
 void audio_output_toggle_mute(audio_output_t *ao)
 {
     if (ao) ao->muted = !ao->muted;
@@ -425,33 +462,38 @@ uint32_t audio_output_get_processed_count(const audio_output_t *ao)
     return ao ? atomic_load(&ao->processed_count) : 0;
 }
 
-/* A2DP data callback (Bluedroid BTC thread context).
- * Must never modify `data` in place nor block: copy the frame into the
- * ringbuffer and return immediately. DSP + I2S write happen in audio_out_task. */
+/* Called by Bluetooth (in its own task) with each piece of music. It must
+ * not change the data or wait for anything: the piece is copied into the
+ * waiting buffer and the function returns at once. The playing task does
+ * the rest. */
 void audio_output_a2dp_data_cb(audio_output_t *ao, const uint8_t *data, uint32_t len)
 {
     if (!ao || !data || len == 0) return;
     if (!ao->a2dp_ring || !ao->task_running) return;
     if (ao->muted) return;
-    /* Drop 44.1 kHz A2DP frames while I2S runs at 8/16 kHz SCO rates;
-     * otherwise call audio is severely distorted (CODE_REVIEW 1.7). */
+    /* During a call the DAC runs at call settings. Music sent to it then
+     * would badly distort the call, so it is thrown away. */
     if (!ao->is_a2dp_mode) return;
     if (len > ao->scratch_bytes) {
         atomic_fetch_add(&ao->drop_count, 1);
         return;
     }
-    /* Zero-block send: never stall the BT stack; drop + count on overflow. */
+    /* Never wait: if the waiting buffer is full, the piece is lost (and
+     * counted) rather than holding up Bluetooth. */
     if (xRingbufferSend(ao->a2dp_ring, data, len, 0) != pdTRUE) {
         atomic_fetch_add(&ao->drop_count, 1);
     }
 }
 
+/* Called by Bluetooth with each piece of call sound from the phone. The
+ * sound is mono, so it is copied to both the left and right channel, set
+ * to the current volume and sent straight to the DAC. */
 void audio_output_hfp_recv_cb(audio_output_t *ao, const uint8_t *data, uint32_t len)
 {
     if (!ao || !data || len == 0) return;
     if (ao->mutex && !xSemaphoreTake(ao->mutex, pdMS_TO_TICKS(10))) return;
-    /* Mode gate under the mutex so a concurrent switch cannot slip an SCO
-     * frame into an A2DP-configured channel (CODE_REVIEW 1.7). */
+    /* Check under the lock that we really are in call mode, so call sound
+     * can never reach the DAC while it is set up for music. */
     if (ao->muted || !ao->initialized || ao->tx_handle == NULL || ao->is_a2dp_mode) {
         if (ao->mutex) xSemaphoreGive(ao->mutex);
         return;
@@ -468,14 +510,18 @@ void audio_output_hfp_recv_cb(audio_output_t *ao, const uint8_t *data, uint32_t 
         ao->sco_stereo_buf[i * 2]     = scaled;
         ao->sco_stereo_buf[i * 2 + 1] = scaled;
     }
-    /* BT stack context with the mutex held: bounded, like the A2DP path. A
-     * 240-sample block lasts 15 ms at 16 kHz, so 20 ms only drops on a stall. */
+    /* We are in Bluetooth's task and hold the lock, so the wait is limited
+     * (to AUDIO_SCO_IO_TIMEOUT_MS). One piece of call sound lasts 15 ms, so
+     * sound is only lost if the DAC is really stuck. */
     size_t written = 0;
     i2s_channel_write(ao->tx_handle, ao->sco_stereo_buf, stereo_len, &written, AUDIO_SCO_IO_TIMEOUT_MS);
 
     if (ao->mutex) xSemaphoreGive(ao->mutex);
 }
 
+/* Called by Bluetooth when it wants microphone sound to send to the phone.
+ * Reads the microphone, keeps only one channel (the phone expects mono) and
+ * fills the buffer; sends silence if the microphone is not available. */
 uint32_t audio_output_hfp_send_cb(audio_output_t *ao, uint8_t *data, uint32_t len)
 {
     if (!data || len == 0) return 0;

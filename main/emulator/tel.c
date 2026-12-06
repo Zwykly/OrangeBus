@@ -1,3 +1,12 @@
+/*
+ * Telephone emulation.
+ *
+ * Pretends to be a factory-fitted BMW phone, so the car shows the call
+ * state: the phone light (red = no phone, green = connected, blinking green
+ * = incoming call), the phone status that makes the radio mute its own sound
+ * during a call, and the caller's name or number on the display.
+ */
+
 #include "tel.h"
 #include <stdlib.h>
 #include <string.h>
@@ -8,24 +17,25 @@
 #include "ibus_config.h"
 
 #define TAG "TEL"
-#define TEL_STATUS_INTERVAL 5000
-#define TEL_LED_INTERVAL 10000
+#define TEL_STATUS_INTERVAL 5000   /* repeat the phone status this often while a phone is connected */
+#define TEL_LED_INTERVAL 10000     /* repeat the phone light this often */
 
 struct tel_t {
     ibus_t *ibus;
     ibus_config_t *config;
     bool ignitionOn;
-    bool connected;
-    bool callActive;
-    bool callIncoming;
-    char callerId[TEL_CALLER_ID_MAX];
-    uint32_t lastStatusTime;
-    uint32_t lastLEDTime;
+    bool connected;      /* a phone is connected for calls */
+    bool callActive;     /* a call is in progress */
+    bool callIncoming;   /* the phone is ringing */
+    char callerId[TEL_CALLER_ID_MAX];   /* caller's name or number */
+    uint32_t lastStatusTime;   /* when the status was last sent */
+    uint32_t lastLEDTime;      /* when the light was last sent */
 };
 
-/* Wysyła aktualny status telefonu na magistralę IBus.
- * All tel_send_* stay silent with the ignition off: a frame on a sleeping bus
- * wakes the car's modules (phone connecting while walking up to the car).
+/* Sends the current phone status to the car.
+ * None of the tel_send_* functions send anything while the ignition is off.
+ * A message on a sleeping bus would wake the car's modules - for example
+ * when the phone connects while the driver walks up to the car.
  * tel_on_ignition() sends the current state once the displays are awake. */
 static void tel_send_status(tel_t *tel)
 {
@@ -42,7 +52,8 @@ static void tel_send_status(tel_t *tel)
     tel->lastStatusTime = xTaskGetTickCount() * portTICK_PERIOD_MS;
 }
 
-/* Wysyła stan diody LED w zależności od połączenia i rozmowy */
+/* Sends the phone light: green during a call or when connected, blinking
+ * green while ringing, red when no phone is connected. */
 static void tel_send_led(tel_t *tel)
 {
     if (!tel->ignitionOn) return;
@@ -60,7 +71,7 @@ static void tel_send_led(tel_t *tel)
     tel->lastLEDTime = xTaskGetTickCount() * portTICK_PERIOD_MS;
 }
 
-/* Wysyła identyfikator dzwoniącego na wyświetlacz radia */
+/* Shows the caller's name or number on the display. */
 static void tel_send_caller_id(tel_t *tel)
 {
     if (!tel->ignitionOn || strlen(tel->callerId) == 0) return;
@@ -73,7 +84,8 @@ static void tel_send_caller_id(tel_t *tel)
     }
 }
 
-/* Tworzy nową instancję emulatora telefonu TEL */
+/* Creates the telephone emulation. Returns NULL if there is not enough
+ * memory. */
 tel_t *tel_create(ibus_t *ibus, ibus_config_t *config)
 {
     tel_t *tel = calloc(1, sizeof(tel_t));
@@ -88,7 +100,7 @@ void tel_destroy(tel_t *tel)
     free(tel);
 }
 
-/* Inicjalizuje stan emulatora telefonu */
+/* Starts with no phone, no call and no caller. */
 esp_err_t tel_init(tel_t *tel)
 {
     if (!tel) return ESP_ERR_INVALID_ARG;
@@ -99,7 +111,8 @@ esp_err_t tel_init(tel_t *tel)
     return ESP_OK;
 }
 
-/* Ustawia stan połączenia z telefonem i aktualizuje wskaźniki */
+/* A phone connected or disconnected (for calls): update the light and
+ * status. */
 void tel_set_connected(tel_t *tel, bool connected)
 {
     if (!tel || tel->connected == connected) return;
@@ -108,7 +121,8 @@ void tel_set_connected(tel_t *tel, bool connected)
     tel_send_status(tel);
 }
 
-/* Aktywuje lub kończy rozmowę i aktualizuje status */
+/* A call started or ended: update the status, the light and the caller
+ * text. */
 void tel_set_call_active(tel_t *tel, bool active)
 {
     if (!tel) return;
@@ -128,7 +142,7 @@ void tel_set_call_active(tel_t *tel, bool active)
     }
 }
 
-/* Ustawia stan połączenia przychodzącego i powiadamia radio */
+/* The phone started or stopped ringing: tell the car. */
 void tel_set_call_incoming(tel_t *tel, bool incoming)
 {
     if (!tel) return;
@@ -138,14 +152,16 @@ void tel_set_call_incoming(tel_t *tel, bool incoming)
         tel_send_status(tel);
         tel_send_led(tel);
     } else if (wasIncoming && !tel->callActive) {
-        /* Rejected or missed: drop the caller and stop the green blink. */
+        /* The call was rejected or missed: forget the caller and stop the
+         * green blinking. */
         memset(tel->callerId, 0, sizeof(tel->callerId));
         tel_send_status(tel);
         tel_send_led(tel);
     }
 }
 
-/* Ustawia identyfikator dzwoniącego i wysyła go na wyświetlacz */
+/* Stores the caller's name or number and shows it if a call is ringing or
+ * in progress. */
 void tel_set_caller_id(tel_t *tel, const char *id)
 {
     if (!tel || !id) return;
@@ -156,21 +172,24 @@ void tel_set_caller_id(tel_t *tel, const char *id)
     }
 }
 
+/* Follows the ignition. When it comes on, the current phone state is sent
+ * right away. */
 void tel_on_ignition(tel_t *tel, bool ignitionOn)
 {
     if (!tel) return;
     bool wasOn = tel->ignitionOn;
     tel->ignitionOn = ignitionOn;
     if (ignitionOn && !wasOn) {
-        /* Displays just woke up: show the current phone state right away. */
+        /* The displays have just woken up: show the phone state now. */
         tel_send_led(tel);
         tel_send_status(tel);
         tel_send_caller_id(tel);
     }
 }
 
-/* Periodic status/LED refresh. Silent with the ignition off so OrangeBus never
- * keeps the car's modules (and the bus) awake. */
+/* Runs every 100 ms and repeats the status and light at regular intervals.
+ * Sends nothing with the ignition off, so OrangeBus never keeps the car
+ * awake. */
 void tel_tick(tel_t *tel)
 {
     if (!tel || !tel->ignitionOn) return;
@@ -183,6 +202,7 @@ void tel_tick(tel_t *tel)
     }
 }
 
+/* Current state, for status reports. */
 bool tel_is_connected(const tel_t *tel)
 {
     return tel ? tel->connected : false;

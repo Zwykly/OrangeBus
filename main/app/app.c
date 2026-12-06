@@ -1,3 +1,20 @@
+/*
+ * OrangeBus main application.
+ *
+ * Starts every part of the device and connects them to each other. The car
+ * side listens to the I-BUS (the shared data line BMW modules use to talk to
+ * each other) and pretends to be a CD changer, so the factory radio plays our
+ * Bluetooth audio. The phone side handles music, calls and track info. This
+ * file passes events between the two: radio buttons become phone commands,
+ * and phone state shows up on the radio.
+ *
+ * Based on BlueBus by Ted Salmon (https://github.com/tedsalmon/BlueBus),
+ * Copyright 2018 Ted Salmon, BlueBus License - see THIRD_PARTY_NOTICES.md.
+ * The start-up messages, ignition handling and KL-99 mode rules follow BlueBus
+ * firmware/application/handler/handler_ibus.c and handler_bt.c. The code
+ * itself was written new for the ESP32.
+ */
+
 #include "app.h"
 #include "app_private.h"
 #include "app_debug.h"
@@ -35,20 +52,25 @@
 
 #define TAG "ORANGEBUS"
 
-/* TODO: Globalna instancja kontekstu - wzorzec singleton wymagany przez model
- * callbackow ESP-IDF. Do refaktoryzacji gdyby zaszla potrzeba wielu instancji. */
+/* The one shared application state. It has to be a global because the I-BUS
+ * callbacks below receive only the message, not a pointer to our state.
+ * TODO: pass the state through the callbacks if a second instance is ever
+ * needed. */
 static ibus_ctx_t *s_ibus_ctx = NULL;
 
 
+/* True once Bluetooth and audio have finished starting (see app_run). */
 static bool bt_ready(const ibus_ctx_t *ic)
 {
     return __atomic_load_n(&ic->btReady, __ATOMIC_ACQUIRE);
 }
 
-/* Callback: first valid frame from another module since boot - the bus is
- * alive. Announce the CD changer and ask the IKE for the ignition state (we may
- * have missed its broadcast while booting). Never sent into a silent bus, so it
- * cannot wake a sleeping car. Same sequence as BlueBus. */
+/* Called for the first valid message from another module after start-up,
+ * which tells us the car is awake. We tell the radio a CD changer is present
+ * and ask the instrument cluster (IKE) whether the ignition is on, because we
+ * may have missed its announcement while starting. We wait for this first
+ * message so we never talk into a silent bus and wake a sleeping car.
+ * Same order of messages as BlueBus HandlerIBusFirstMessageReceived. */
 static void on_first_frame(uint8_t *data, uint8_t len)
 {
     (void)data;
@@ -58,7 +80,8 @@ static void on_first_frame(uint8_t *data, uint8_t len)
     ibus_send_ike_ignition_request(ic->ibus);
 }
 
-/* Callback: the radio pinged the CD changer (the driver already answered). */
+/* Called when the radio checks whether the CD changer is still there. The
+ * I-BUS code has already answered; here we only update the changer state. */
 static void on_cdc_ping(uint8_t *data, uint8_t len)
 {
     (void)data;
@@ -66,13 +89,18 @@ static void on_cdc_ping(uint8_t *data, uint8_t len)
     cdc_on_ping(s_ibus_ctx->cdc);
 }
 
-/* Phones leave reconnecting to the car kit, and every drive starts from a cold
- * boot, so with the ignition on we page the phone saved in NVS ourselves (like
- * BlueBus reconnecting to its last device). Retried while the phone is not in
- * range yet - the driver is still walking to the car - then left to the phone. */
-#define APP_BT_RECONNECT_INTERVAL_MS 15000
-#define APP_BT_RECONNECT_MAX_TRIES   20     /* ~5 min of paging per ignition on */
-#define APP_BT_RECONNECT_NO_IGN_MS   10000  /* bench: no IKE has answered by then */
+/* Reconnecting to the last phone.
+ * Phones expect the car to start the connection, and our board starts from
+ * scratch on every drive. So when the ignition is on we call the last phone
+ * we were connected to (its address is kept in flash memory), as BlueBus
+ * does with its last device. The phone may not be in range yet - the driver
+ * may still be walking to the car - so we keep trying for a while, then stop
+ * and leave it to the phone. */
+#define APP_BT_RECONNECT_INTERVAL_MS 15000  /* time between attempts */
+#define APP_BT_RECONNECT_MAX_TRIES   20     /* about 5 minutes of trying each time the ignition goes on */
+#define APP_BT_RECONNECT_NO_IGN_MS   10000  /* on the bench with no car: start trying after 10 s anyway */
+
+/* Starts a new round of reconnect attempts, beginning now. */
 
 static void bt_reconnect_restart(ibus_ctx_t *ic)
 {
@@ -80,13 +108,14 @@ static void bt_reconnect_restart(ibus_ctx_t *ic)
     ic->btReconnectAtMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
 }
 
-/* A phone whose pairing we lost (bonds erased) would only fail authentication. */
+/* Checks that we are still paired with this phone. If the pairing was erased,
+ * calling the phone would only end in a failed login, so we don't try. */
 static bool bt_is_bonded(const uint8_t bda[6])
 {
     int num = esp_bt_gap_get_bond_device_num();
     if (num <= 0) return false;
     esp_bd_addr_t *list = malloc(num * sizeof(esp_bd_addr_t));
-    if (!list) return true;   /* cannot tell: let the page decide */
+    if (!list) return true;   /* out of memory, can't check: just try the call */
     bool found = false;
     if (esp_bt_gap_get_bond_device_list(&num, list) == ESP_OK) {
         for (int i = 0; i < num && !found; i++) {
@@ -97,9 +126,10 @@ static bool bt_is_bonded(const uint8_t bda[6])
     return found;
 }
 
-/* ibus_task tick, Bluetooth up. Stops for this ignition cycle once any phone
- * connects (A2DP or calls): a phone dropped later is not paged back, so the
- * driver can still disconnect it from the phone. */
+/* Runs every 100 ms once Bluetooth is up and makes the next reconnect attempt
+ * when it is due. Once any phone connects (for music or for calls) we stop
+ * trying until the next time the ignition goes on. That way, if the driver
+ * disconnects on purpose from the phone, we don't keep pulling it back. */
 static void bt_reconnect_tick(ibus_ctx_t *ic)
 {
     if (ic->btReleased || ic->btReconnectTries >= APP_BT_RECONNECT_MAX_TRIES) return;
@@ -133,13 +163,17 @@ static void bt_reconnect_tick(ibus_ctx_t *ic)
     hfp_client_connect(ic->hfp, bda);
 }
 
-/* Like BlueBus HandlerIBusIKEIgnitionStatus: ignition off drops the phone's
- * audio links, so nothing plays into a radio that is off. Unlike BlueBus
- * (whose debug console is a UART) we stay connectable - only hidden from
- * discovery - because the SPP debug app must always be able to get back in.
- * Ignition on makes us discoverable again and pages the last phone again (see
- * bt_reconnect_tick). Runs only once Bluetooth is up; ibus_task re-applies
- * the state then (see bt_sync_ignition). */
+/* Makes Bluetooth follow the ignition, as BlueBus HandlerIBusIKEIgnitionStatus
+ * does.
+ * Ignition off: disconnect the phone's music and call links, so nothing plays
+ * into a radio that is switched off, and hide from new phones.
+ * Unlike BlueBus, we still accept connections from phones that already know
+ * us. BlueBus has a wired debug port; ours is the Bluetooth serial (SPP)
+ * debug app, which must always be able to get back in.
+ * Ignition on: become visible again and start calling the last phone (see
+ * bt_reconnect_tick).
+ * Does nothing until Bluetooth has started; bt_sync_ignition catches up
+ * afterwards. */
 static void bt_follow_ignition(ibus_ctx_t *ic, bool on)
 {
     if (!bt_ready(ic)) return;
@@ -158,9 +192,10 @@ static void bt_follow_ignition(ibus_ctx_t *ic, bool on)
     }
 }
 
-/* ibus_task tick: an ignition state reported before Bluetooth was up (cold
- * boot on a bus wake-up) is applied to it once. With no state reported (bench,
- * no bus) Bluetooth stays connectable. */
+/* Runs every 100 ms. When the car wakes the board, the ignition state often
+ * arrives before Bluetooth has finished starting. This applies that state to
+ * Bluetooth once, as soon as Bluetooth is ready. If no ignition state was ever
+ * received (bench test, no car), Bluetooth simply stays open. */
 static void bt_sync_ignition(ibus_ctx_t *ic)
 {
     if (ic->btIgnSynced || !bt_ready(ic)) return;
@@ -170,8 +205,9 @@ static void bt_sync_ignition(ibus_ctx_t *ic)
     }
 }
 
-/* Ignition state for every module. Used for real IKE broadcasts and for the
- * internal KL-99 state (BlueBus IBusSetInternalIgnitionStatus). */
+/* Tells every part of the device whether the ignition is on. Used both for
+ * the real ignition state from the instrument cluster and for our own KL-99
+ * state (see kl99_set), like BlueBus IBusSetInternalIgnitionStatus. */
 static void apply_ignition(ibus_ctx_t *ic, bool on)
 {
     ic->ignReported = true;
@@ -188,10 +224,16 @@ static void apply_ignition(ibus_ctx_t *ic, bool on)
     }
 }
 
-/* KL-99 ends after this long without any frame from the radio
- * (BlueBus HANDLER_KL99_RAD_TIMEOUT_MILLIS). */
+/* KL-99 mode (name taken from BlueBus).
+ * The radio can be switched on while the key is out of the ignition. The car
+ * then says "ignition off", but the radio still asks the CD changer to play.
+ * In that case we act as if the ignition were on, so music still works.
+ * The mode ends when the radio stops playback, when the instrument cluster
+ * reports a real ignition state, or when the radio has been silent for this
+ * long, meaning it was switched off (BlueBus HANDLER_KL99_RAD_TIMEOUT_MILLIS). */
 #define APP_KL99_RAD_TIMEOUT_MS 60000
 
+/* Turns KL-99 mode on or off and passes the resulting ignition state on. */
 static void kl99_set(ibus_ctx_t *ic, bool on)
 {
     if (ic->kl99 == on) return;
@@ -201,7 +243,8 @@ static void kl99_set(ibus_ctx_t *ic, bool on)
     apply_ignition(ic, on);
 }
 
-/* ibus_task tick: the radio went quiet, so it was switched off. */
+/* Runs every 100 ms: ends KL-99 mode once the radio has gone quiet, because
+ * that means it was switched off. */
 static void kl99_tick(ibus_ctx_t *ic)
 {
     if (!ic->kl99) return;
@@ -211,9 +254,10 @@ static void kl99_tick(ibus_ctx_t *ic)
     }
 }
 
-/* Callback: radio -> CDC command (status poll, play, stop, next/prev...).
- * The CDC reply goes out first - the radio drops a changer that answers late -
- * then the matching Bluetooth action is queued. */
+/* Called when the radio sends a command to the CD changer (status check, play,
+ * stop, next/previous track...). We answer the radio first, because it gives
+ * up on a changer that answers too slowly, and only then pass the matching
+ * command on to the phone. */
 static void on_cdc_request(uint8_t *data, uint8_t len)
 {
     ibus_ctx_t *ic = s_ibus_ctx;
@@ -221,7 +265,7 @@ static void on_cdc_request(uint8_t *data, uint8_t len)
     cdc_on_request(ic->cdc, data, len);
 
     uint8_t command = data[0];
-    /* After the reply, so the radio never waits on it. */
+    /* Done after the answer above, so the radio is never kept waiting. */
     if (command == ORANGEBUS_IBUS_CDC_CMD_START_PLAYING && !cdc_is_ignition_on(ic->cdc)) {
         kl99_set(ic, true);
     } else if (command == ORANGEBUS_IBUS_CDC_CMD_STOP_PLAYING && ic->kl99) {
@@ -251,15 +295,17 @@ static void on_cdc_request(uint8_t *data, uint8_t len)
         break;
     case ORANGEBUS_IBUS_CDC_CMD_CHANGE_TRACK:
     case ORANGEBUS_IBUS_CDC_CMD_CHANGE_TRACK_BL: {
-        /* Direction is in the second byte for both variants: 0x00 = next. */
+        /* Both forms of this command carry the direction in the second
+         * byte: 0x00 means next track, anything else previous. */
         bool next = (len < 2) || (data[1] == ORANGEBUS_IBUS_CDC_TRACK_NEXT);
         avrcp_controller_send_passthrough(ic->avrcp,
             next ? ESP_AVRC_PT_CMD_FORWARD : ESP_AVRC_PT_CMD_BACKWARD);
         break;
     }
     case ORANGEBUS_IBUS_CDC_CMD_RANDOM_MODE:
-        /* The radio's RND button: second byte 0x01 = on. Mirrored to the
-         * phone's shuffle (BlueBus only echoes it back to the radio). */
+        /* The radio's random (RND) button; second byte 0x01 means on.
+         * We switch the phone's shuffle to match. (BlueBus only confirms
+         * the setting back to the radio.) */
         avrcp_controller_set_shuffle(ic->avrcp, len >= 2 && data[1] == 0x01);
         break;
     default:
@@ -267,10 +313,9 @@ static void on_cdc_request(uint8_t *data, uint8_t len)
     }
 }
 
-/* Callback: steering wheel R/T (voice) button. Mirrors BlueBus: a short press
- * answers / ends calls (or toggles playback when we are the active source),
- * a long hold toggles the phone's voice assistant. Next/Prev are ignored here:
- * the radio turns them into CDC track-change commands. */
+/* Called for the R/T (voice) button on the steering wheel.
+ * The next/previous buttons are not handled here: the radio turns them into
+ * CD changer track-change commands, which on_cdc_request handles. */
 static void on_mfl_button(uint8_t *data, uint8_t len)
 {
     ibus_ctx_t *ic = s_ibus_ctx;
@@ -284,9 +329,10 @@ static void on_mfl_button(uint8_t *data, uint8_t len)
         if (hfp_client_is_enabled(ic->hfp)) {
             hfp_client_toggle_voice_recognition(ic->hfp);
         } else if (a2dp_sink_get_state(ic->a2dp) >= ORANGEBUS_A2DP_CONNECTED) {
-            /* Media-only: no HFP to start the assistant with. The AVRCP
-             * voice key works on some phones; it then listens on the
-             * phone's own mic. */
+            /* Music-only mode: there is no call link to start the
+             * assistant through. Some phones accept a "voice" button
+             * over the music remote-control link instead; the assistant
+             * then listens through the phone's own microphone. */
             avrcp_controller_send_passthrough(ic->avrcp, AVRCP_PT_CMD_VOICE_RECOG);
         }
     } else if (button == ORANGEBUS_IBUS_MFL_BTN_VOICE_REL && !ic->mflVoiceHeld) {
@@ -307,8 +353,9 @@ static void on_mfl_button(uint8_t *data, uint8_t len)
     }
 }
 
-/* Converts a volume data byte (bit0 = up, high nibble = steps) to a signed
- * percentage change. */
+/* Turns a volume message into a volume change in percent: positive for up,
+ * negative for down. In the message byte the lowest bit means "up" and the
+ * upper four bits give the number of steps. */
 static int8_t volume_delta(uint8_t volumeByte, int8_t percentPerStep)
 {
     uint8_t steps = ORANGEBUS_IBUS_VOL_STEPS(volumeByte);
@@ -318,9 +365,9 @@ static int8_t volume_delta(uint8_t volumeByte, int8_t percentPerStep)
     return (volumeByte & ORANGEBUS_IBUS_VOL_DIR_UP_MASK) ? (int8_t)delta : (int8_t)-delta;
 }
 
-/* Callback: steering wheel volume keys. Outside a call the radio already
- * applies them to its own output, so we only follow them while call audio
- * (which we generate) is open - otherwise the volume would be applied twice. */
+/* Called for the volume buttons on the steering wheel. For music the radio
+ * already changes its own volume, so we only react during a call, when the
+ * sound comes from us. Otherwise the change would be applied twice. */
 static void on_mfl_volume(uint8_t *data, uint8_t len)
 {
     ibus_ctx_t *ic = s_ibus_ctx;
@@ -331,13 +378,14 @@ static void on_mfl_volume(uint8_t *data, uint8_t len)
     }
 }
 
-/* Callback: ignition status from the IKE - notifies every module. */
+/* Called when the instrument cluster (IKE) reports the ignition state; passes
+ * it on to every part of the device. */
 static void on_ignition_status(uint8_t *data, uint8_t len)
 {
     ibus_ctx_t *ic = s_ibus_ctx;
     if (len < 1) return;
     bool on = (data[0] != ORANGEBUS_IBUS_IGNITION_OFF);
-    /* A real IKE state always wins over the internal KL-99 one. */
+    /* The real state from the car always wins over our own KL-99 guess. */
     if (ic->kl99) {
         ic->kl99 = false;
         ESP_LOGI(TAG, "KL-99 cleared by the IKE (ignition %s)", on ? "on" : "off");
@@ -345,9 +393,8 @@ static void on_ignition_status(uint8_t *data, uint8_t len)
     apply_ignition(ic, on);
 }
 
-/* Callback: radio -> TEL volume step (bit0 = up, high nibble = steps). The
- * radio controls the music volume itself; only call audio, which we generate,
- * follows the knob (BlueBus HandlerIBusTELVolumeChange). */
+/* Called when the volume knob is turned while the radio is in phone mode.
+ * The radio sets the music volume itself; only call audio, which comes from us. */
 static void on_rad_volume(uint8_t *data, uint8_t len)
 {
     ibus_ctx_t *ic = s_ibus_ctx;
@@ -358,8 +405,8 @@ static void on_rad_volume(uint8_t *data, uint8_t len)
     }
 }
 
-/* Callback: the MIR radio wrote its own CD text ("CD 7-..") - ours goes
- * straight back over it (BlueBus CD53IBusRADWriteDisplay). */
+/* Called when a MIR-type radio writes its own CD text (such as "CD 7-01")
+ * on the display. We put our track info straight back over it. */
 static void on_rad_cd_text(uint8_t *data, uint8_t len)
 {
     (void)data;
@@ -367,29 +414,35 @@ static void on_rad_cd_text(uint8_t *data, uint8_t len)
     ui_mir_on_radio_text(s_ibus_ctx->uiMir);
 }
 
-/* Callback: GT screen owner (0x45, bit0 = navigation). */
+/* Called when the navigation computer (GT) reports who owns the screen.
+ * The lowest bit set means the navigation is showing its own picture. */
 static void on_gt_screen_mode(uint8_t *data, uint8_t len)
 {
     if (len < 1) return;
     ui_mir_on_screen_mode(s_ibus_ctx->uiMir, (data[0] & 0x01) != 0);
 }
 
-/* Callback: status GM (wariant ZKE) - wykrywanie sprzetu dla komfortu */
+/* Called with a status reply from the body control module (GM). Used to find
+ * out which version of the module the car has, so the comfort features send
+ * the right commands. */
 static void on_gm_status(uint8_t *data, uint8_t len)
 {
     ibus_ctx_t *ic = s_ibus_ctx;
     comfort_on_gm_status(ic->comfort, data, len);
 }
 
-/* Callback: status LCM (wariant swiatel) - wykrywanie sprzetu dla komfortu */
+/* Called with a status reply from the light control module (LCM). Used to
+ * find out which version of the module the car has, for the comfort
+ * features. */
 static void on_lm_status(uint8_t *data, uint8_t len)
 {
     ibus_ctx_t *ic = s_ibus_ctx;
     comfort_on_lm_status(ic->comfort, data, len);
 }
 
-/* Callback: key-fob frame from the GM (00 04 BF 72 xx). The action is the high
- * nibble of xx: 1 = lock, 2 = unlock (low nibble = key number). */
+/* Called when a remote key button is pressed (message 00 04 BF 72 xx from the
+ * body module). The upper four bits of xx say what was pressed: 1 = lock,
+ * 2 = unlock. The lower four bits are the key number. */
 static void on_door_lock(uint8_t *data, uint8_t len)
 {
     ibus_ctx_t *ic = s_ibus_ctx;
@@ -402,7 +455,8 @@ static void on_door_lock(uint8_t *data, uint8_t len)
     }
 }
 
-/* Aktywuje interfejs UI zgodnie z konfiguracja (ui_mode), deaktywuje pozostale */
+/* Switches on the display driver chosen in the settings ("ui_mode") and
+ * switches all the others off. */
 void set_active_ui(ibus_ctx_t *ic)
 {
     uint8_t uiMode = ibus_config_get(ic->config, "ui_mode");
@@ -412,9 +466,11 @@ void set_active_ui(ibus_ctx_t *ic)
     ui_mir_set_active(ic->uiMir, uiMode == ORANGEBUS_UI_MODE_MIR);
 }
 
-/* Formats the track info. metaMode: 0=title-artist, 1=artist-title,
- * 2=title, 3=title|artist. compact caps each field so the line fits 24
- * characters (displays that cannot scroll); otherwise the text is complete. */
+/* Builds the line of track info to show. metaMode picks the layout:
+ * 0 = "title - artist", 1 = "artist - title", 2 = title only,
+ * 3 = "title|artist".
+ * With compact set, each part is shortened so the line fits in 24 characters,
+ * for displays that cannot scroll. Otherwise the full text is kept. */
 static void format_metadata(const orangebus_metadata_t *meta, bool playing, uint8_t metaMode,
                             bool compact, char *out, size_t outSize)
 {
@@ -435,8 +491,9 @@ static void format_metadata(const orangebus_metadata_t *meta, bool playing, uint
     }
 }
 
-/* Formats track info for the active UI and shows it. The MIR scrolls, so it
- * gets the full text; the MID and CD53 keep the compact 24-char version. */
+/* Shows the track info on whichever display is in use. The MIR radio display
+ * can scroll, so it gets the full text; the MID and CD53 displays get the
+ * shortened 24-character version. */
 void send_metadata_to_ui(ibus_ctx_t *ic, const orangebus_metadata_t *meta, bool playing)
 {
     if (!meta) return;
@@ -465,8 +522,10 @@ void send_metadata_to_ui(ibus_ctx_t *ic, const orangebus_metadata_t *meta, bool 
     }
 }
 
-/* Every 100 ms, once Bluetooth is up: follows A2DP/AVRCP/HFP state changes
- * and mirrors them onto the I-BUS emulators. */
+/* Runs every 100 ms once Bluetooth is up. Watches for changes on the phone
+ * side - music playing or paused, new track info, call state, caller name -
+ * and shows them to the car through the CD changer, telephone and display
+ * parts. */
 static void bt_sync_tick(ibus_ctx_t *ic)
 {
     orangebus_a2dp_state_t a2dpState = a2dp_sink_get_state(ic->a2dp);
@@ -503,9 +562,10 @@ static void bt_sync_tick(ibus_ctx_t *ic)
     orangebus_hfp_state_t hfpState = hfp_client_get_state(ic->hfp);
     if (hfpState != ic->lastHfpState) {
         ic->lastHfpState = hfpState;
-        /* Mirror the whole state each time, so leaving a call (ended,
-         * rejected or missed) clears the TEL flags as well. Active
-         * first: clearing "incoming" while a call is active is silent. */
+        /* Send the complete call state each time, so that when a call
+         * ends (hung up, rejected or missed) the car's phone indicators
+         * are cleared too. "Active" is set before "incoming" is cleared,
+         * so answering a call doesn't briefly show "no call". */
         tel_set_connected(ic->tel, hfpState != ORANGEBUS_HFP_IDLE);
         tel_set_call_active(ic->tel, hfpState == ORANGEBUS_HFP_ACTIVE
                                      || hfpState == ORANGEBUS_HFP_AUDIO_OPEN);
@@ -514,7 +574,8 @@ static void bt_sync_tick(ibus_ctx_t *ic)
             ic->lastCallerId[0] = '\0';
         }
     }
-    /* +CLIP usually arrives after the ring, so keep checking. */
+    /* The caller's number or name usually arrives a moment after the phone
+     * starts ringing, so keep checking for it during the call. */
     if (hfpState == ORANGEBUS_HFP_INCOMING || hfpState == ORANGEBUS_HFP_ACTIVE) {
         const char *callerId = hfp_client_get_caller_id(ic->hfp);
         if (callerId[0] && strcmp(callerId, ic->lastCallerId) != 0) {
@@ -525,17 +586,18 @@ static void bt_sync_tick(ibus_ctx_t *ic)
     }
 }
 
-/* Glowne zadanie I-BUS: odbiera pakiety, co 100ms wywoluje tick() wszystkich
- * modulow i synchronizuje stany A2DP/HFP z emulatorami I-BUS */
+/* The main loop for the car side. It reads incoming I-BUS messages, gives
+ * every part of the device its regular 100 ms turn, and keeps the car up to
+ * date with what the phone is doing. */
 static void ibus_task(void *arg)
 {
     ibus_ctx_t *ic = (ibus_ctx_t *)arg;
     uint32_t lastTick = xTaskGetTickCount() * portTICK_PERIOD_MS;
 
-    /* This task runs the power policy: if it ever hangs with PWR_HOLD released
-     * the board would stay on forever. The task watchdog (panic enabled in
-     * sdkconfig) resets the chip instead. Out of the box it only watches the
-     * idle tasks, so subscribe explicitly. */
+    /* This loop also decides when the board switches itself off. If it ever
+     * froze, the board could stay powered forever and drain the car battery.
+     * The watchdog timer restarts the chip if this loop stops checking in.
+     * By default the watchdog does not watch this loop, so we sign it up. */
     esp_err_t wdtRet = esp_task_wdt_add(NULL);
     if (wdtRet != ESP_OK) {
         ESP_LOGW(TAG, "ibus_task not watched by the task WDT: %s", esp_err_to_name(wdtRet));
@@ -568,18 +630,19 @@ static void ibus_task(void *arg)
                 set_active_ui(ic);
             }
 
-            /* Bluetooth/audio come up after the I-BUS (see app_run). */
+            /* Bluetooth and audio start later than the I-BUS (see app_run). */
             if (bt_ready(ic)) {
                 bt_sync_tick(ic);
                 bt_reconnect_tick(ic);
             }
         }
 
-        /* DEBUG:* commands from SPP run here, next to the real RX handlers. */
+        /* Test commands from the debug app ("DEBUG:...") run here, in the
+         * same loop as real car messages, so the two never collide. */
         if (bt_ready(ic)) app_debug_poll(ic);
 
-        /* Event-driven idle: wake early on UART RX, else re-check 100 ms
-         * ticks at 10 ms granularity (CODE_REVIEW 3.3). */
+        /* Rest until a new byte arrives from the car, but no longer than
+         * 10 ms, so the 100 ms turns above stay on time. */
         if (!ibus_is_debug_mode(ic->ibus)) {
             ibus_wait_for_data(ic->ibus, 10);
         } else {
@@ -588,10 +651,13 @@ static void ibus_task(void *arg)
     }
 }
 
-/* Comfort callbacks (door lock, GM/LCM variant detection) are wired to the
- * I-BUS dispatcher below; variant pings are polled in comfort_tick. */
+/* Note: the comfort features (door locks, finding the body and light module
+ * versions) get their car messages through the callbacks registered in
+ * app_run. Their regular status requests are sent from comfort_tick. */
 
-/* NVS holds the I-BUS config, the EQ state and the Bluetooth bonds. */
+/* Prepares the flash storage (NVS) that keeps the settings, the equalizer
+ * and the list of paired phones. If the storage is full or was written by an
+ * older format, it is wiped and started fresh. */
 static void nvs_init(void)
 {
     esp_err_t ret = nvs_flash_init();
@@ -602,9 +668,11 @@ static void nvs_init(void)
     ESP_ERROR_CHECK(ret);
 }
 
-/* With power gating the ESP32 cold-boots on every bus wake-up, so the I-BUS
- * side (which needs no Bluetooth) is started first and answers the radio
- * within a few hundred ms; Bluetooth and audio follow in phase 2. */
+/* Starts the whole device. The board is fully powered off while the car
+ * sleeps, so it starts from scratch every time the car wakes up. The radio
+ * expects the CD changer to answer quickly, so the car side (which does not
+ * need Bluetooth) starts first and is ready within a few hundred
+ * milliseconds. Bluetooth and audio start after it, in phase 2. */
 void app_run(void)
 {
     ESP_LOGI(TAG, "========================================");
@@ -621,7 +689,7 @@ void app_run(void)
 
     nvs_init();
 
-    /* ---------- Phase 1: I-BUS, power ---------- */
+    /* ---------- Phase 1: car side (I-BUS) and power control ---------- */
     ibus_config_t *ibusConfig = ibus_config_create();
     ibus_config_init(ibusConfig);
 
@@ -669,8 +737,9 @@ void app_run(void)
     ic->uiBmbt = uiBmbt;
     ic->comfort = comfort;
 
-    /* Needs only the I-BUS: runs from boot like BlueBus, so a Bluetooth
-     * start-up that hangs cannot keep the board powered. */
+    /* Power control only needs the I-BUS, so it starts right away, as in
+     * BlueBus. Even if Bluetooth got stuck while starting, the board would
+     * still switch itself off when the car goes to sleep. */
     power_manager_deps_t pmDeps = { .ibus = ibus, .config = ibusConfig };
     ic->power = power_manager_create(&pmDeps);
     power_manager_init(ic->power);
@@ -690,14 +759,14 @@ void app_run(void)
 
     set_active_ui(ic);
 
-    /* Time-critical bus task runs above CLI/SPP so radio polls are not
-     * delayed by command parsing (CODE_REVIEW 3.5). */
+    /* The car loop gets a higher priority than the command consoles, so
+     * typing a command can never make us answer the radio late. */
     if (xTaskCreate(ibus_task, "ibus_task", 6144, ic, 6, NULL) != pdPASS) {
         ESP_LOGE(TAG, "ibus_task create failed");
     }
     ESP_LOGI(TAG, "I-BUS active on UART2 (9600 8E1), starting Bluetooth...");
 
-    /* ---------- Phase 2: Bluetooth, audio, SPP, CLI ---------- */
+    /* ---------- Phase 2: Bluetooth, audio, debug app and console ---------- */
     bt_manager_init();
 
     audio_output_t *audio = audio_output_create();
@@ -705,7 +774,8 @@ void app_run(void)
 
     eq_processor_t *eq = eq_processor_create();
     eq_processor_init(eq, 44100);
-    /* Bring back the bands, on/off switch and preset name from the last drive. */
+    /* Restore the equalizer settings (bands, on/off, preset name) from the
+     * last drive. */
     eq_state_t *eqState = eq_state_create(eq);
     eq_state_restore_and_start(eqState);
     audio_output_set_eq(audio, eq);
@@ -751,8 +821,10 @@ void app_run(void)
                                 &ic->uiModeChanged, ic->power);
     cli_start(cli_inst);
 
-    /* Publishes every ic field written above to ibus_task. Set even if a
-     * Bluetooth step failed: the power manager must run regardless. */
+    /* Tell the car loop that Bluetooth and audio are ready to use. This is
+     * written in a way that guarantees the loop sees everything set up
+     * above. It is set even if a Bluetooth step failed, so the rest of the
+     * device keeps working. */
     __atomic_store_n(&ic->btReady, true, __ATOMIC_RELEASE);
 
     ESP_LOGI(TAG, "========================================");

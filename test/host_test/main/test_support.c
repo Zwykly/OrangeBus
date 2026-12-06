@@ -38,10 +38,11 @@ static struct {
 } s_config[CONFIG_MAX];
 static int s_configCount;
 
-/* Any non-NULL handle will do: queue and mutex calls are stubbed. */
+/* Any non-empty value will do here: the fake queue and lock functions
+ * ignore it. */
 static int s_handle;
 
-/* --- FreeRTOS stubs --- */
+/* --- Fake FreeRTOS --- */
 
 static TickType_t stub_tick_count(int calls)
 {
@@ -56,7 +57,7 @@ static void stub_task_delay(const TickType_t ticks, int calls)
     s_ms += (ticks ? ticks : 1) * portTICK_PERIOD_MS;
 }
 
-/* --- UART stubs --- */
+/* --- Fake serial port --- */
 
 static esp_err_t stub_uart_install(uart_port_t port, int rxSize, int txSize, int queueSize,
                                    QueueHandle_t *queue, int flags, int calls)
@@ -99,12 +100,13 @@ static esp_err_t stub_uart_set_pin(uart_port_t port, int tx, int rx, int rts, in
                                    int dtr, int dsr, int calls)
 {
     (void)port; (void)rx; (void)rts; (void)cts; (void)dtr; (void)dsr; (void)calls;
-    /* Routing TX back to the UART takes the pin away from GPIO output. */
+    /* Giving the send pin back to the serial port means it is no longer
+     * set by hand. */
     if (tx >= 0 && tx < GPIO_COUNT) s_gpioIsOutput[tx] = false;
     return ESP_OK;
 }
 
-/* --- GPIO stubs --- */
+/* --- Fake pins --- */
 
 static esp_err_t stub_gpio_config(const gpio_config_t *cfg, int calls)
 {
@@ -129,7 +131,8 @@ static int stub_gpio_get_level(gpio_num_t pin, int calls)
 {
     (void)calls;
     if (pin < 0 || pin >= GPIO_COUNT) return 0;
-    /* Undriven pins read high: the I-BUS RX idles recessive. */
+    /* A pin nobody sets reads high, like the I-BUS receive line when the
+     * bus is quiet. */
     return s_gpioIsOutput[pin] && s_gpioOut[pin] >= 0 ? s_gpioOut[pin] : 1;
 }
 
@@ -150,7 +153,7 @@ void test_reg_write(uint32_t reg, uint32_t value)
     }
 }
 
-/* --- setup --- */
+/* --- Start and end of each test --- */
 
 void test_support_setup(void)
 {
@@ -173,8 +176,8 @@ void test_support_setup(void)
 
     xTaskGetTickCount_Stub(stub_tick_count);
     vTaskDelay_Stub(stub_task_delay);
-    /* Single-threaded tests: critical sections and the TX mutex are no-ops,
-     * and the UART event queue stays empty (tests call ibus_process()). */
+    /* The tests run one thing at a time, so locks do nothing, and the serial
+     * port never raises events (the tests call ibus_process() themselves). */
     vPortEnterCritical_Ignore();
     vPortExitCritical_Ignore();
     xQueueCreateMutex_IgnoreAndReturn((QueueHandle_t)&s_handle);
@@ -272,7 +275,7 @@ void test_assert_tx_crc(int index, const uint8_t *body, uint8_t len, int line)
 int test_gpio_level(int pin) { return (pin >= 0 && pin < GPIO_COUNT) ? s_gpioOut[pin] : -1; }
 bool test_gpio_is_output(int pin) { return pin >= 0 && pin < GPIO_COUNT && s_gpioIsOutput[pin]; }
 
-/* --- ibus_config: an in-memory key table instead of NVS --- */
+/* --- Settings: kept in a simple table instead of flash --- */
 
 void test_config_set(const char *key, uint8_t value)
 {

@@ -1,5 +1,6 @@
-/* CD changer emulator: the status reply to every radio command, announce and
- * refresh timing, and that nothing is sent with the ignition off. */
+/* Tests for the pretend CD changer: the answer to every radio command, when
+ * it announces itself and repeats its status, and that it stays silent
+ * with the ignition off. */
 #include "test_support.h"
 #include "unity_fixture.h"
 

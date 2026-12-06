@@ -1,6 +1,6 @@
-# Builds the OrangeBus unit tests (ESP-IDF linux target, Unity + CMock) and
-# runs them inside the espressif/idf:v6.0 Docker image. Docker Desktop must be
-# running. Arguments go to the Unity fixture runner:
+# Builds the OrangeBus automatic tests and runs them inside Docker (image
+# espressif/idf:v6.0), so nothing has to be installed except Docker Desktop,
+# which must be running. Options:
 #
 #   .\test\host_test\run_tests.ps1             run all tests
 #   .\test\host_test\run_tests.ps1 -v          list every test as it runs
@@ -9,7 +9,8 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $image = 'espressif/idf:v6.0'
 $quoted = ($args | ForEach-Object { "'" + ($_ -replace "'", "'\''") + "'" }) -join ' '
 
-# The image's entrypoint activates ESP-IDF; the build log is only shown on failure.
+# The Docker image sets up ESP-IDF by itself. The build output is only shown
+# if the build fails.
 $script = @"
 set -e
 cd /project/test/host_test

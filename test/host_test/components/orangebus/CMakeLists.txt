@@ -1,5 +1,6 @@
-# The firmware sources under test, compiled unchanged for the linux target.
-# shim/ provides the few ESP32 register headers that do not exist there.
+# The firmware files being tested, built without any changes.
+# shim/ provides the few ESP32 chip definitions that do not exist when
+# building for a computer.
 set(fw "${CMAKE_CURRENT_LIST_DIR}/../../../../main")
 
 idf_component_register(

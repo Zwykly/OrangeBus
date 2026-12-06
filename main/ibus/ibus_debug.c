@@ -1,7 +1,16 @@
+/*
+ * Readable names of I-BUS modules and commands, used only in the logs.
+ *
+ * The list of modules is similar to the one in BlueBus by Ted Salmon.
+ * (https://github.com/tedsalmon/BlueBus), firmware/application/lib/ibus.h.
+ * Copyright 2018 Ted Salmon, BlueBus License - see THIRD_PARTY_NOTICES.md.
+ */
+
 #include "ibus_private.h"
 #include "ibus_protocol.h"
 
-/* Every address on the E38/E39/E46/E53 I-BUS (same list as ibus_protocol.h). */
+/* Short name of every module address used on the I-BUS of the BMW E38, E39,
+ * E46 and E53 (the same list as in ibus_protocol.h). */
 const char *ibus_device_name(uint8_t addr)
 {
     switch (addr) {
@@ -39,16 +48,19 @@ const char *ibus_device_name(uint8_t addr)
     }
 }
 
+/* Name of the module that sent a message. */
 const char *ibus_describe_src(uint8_t src)
 {
     return ibus_device_name(src);
 }
 
+/* Name of the module a message is for. */
 const char *ibus_describe_dst(uint8_t dst)
 {
     return ibus_device_name(dst);
 }
 
+/* Short name of the messages we send ourselves; anything else is "OTHER". */
 const char *ibus_describe_cmd(uint8_t src, uint8_t dst, uint8_t cmd)
 {
     if (src == ORANGEBUS_IBUS_DEV_CDC && dst == ORANGEBUS_IBUS_DEV_RAD && cmd == ORANGEBUS_IBUS_CMD_CDC_RESPONSE)

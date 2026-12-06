@@ -1,3 +1,7 @@
+/*
+ * Remembers the equalizer settings across power-off (see eq_state.h).
+ */
+
 #include "eq_state.h"
 #include <stdlib.h>
 #include <string.h>
@@ -10,32 +14,36 @@
 #include "nvs_flash.h"
 
 #define TAG "EQ_STATE"
-#define STATE_NAMESPACE  "eq_state"
+#define STATE_NAMESPACE  "eq_state"   /* flash storage area for the current settings */
 #define STATE_KEY        "active"
-#define PRESET_NAMESPACE "eq_preset"   /* owned by eq_processor.c */
-#define PRESET_PREFIX    "p_"
-#define STATE_VERSION    1
-#define CHECK_PERIOD_US  (2 * 1000 * 1000)
+#define PRESET_NAMESPACE "eq_preset"   /* storage area for named presets (written by eq_processor.c) */
+#define PRESET_PREFIX    "p_"          /* every preset is stored as "p_<name>" */
+#define STATE_VERSION    1             /* raised if the saved layout ever changes */
+#define CHECK_PERIOD_US  (2 * 1000 * 1000)   /* check every 2 seconds (in microseconds) */
 
-/* Stored as one NVS blob. Always memset before filling so padding bytes
- * compare equal in memcmp(). */
+/* The settings, saved in flash as one block. It is always cleared to zero
+ * before being filled in, so two copies with the same settings are also
+ * byte-for-byte equal (including unused gap bytes) and can be compared
+ * directly. */
 typedef struct {
     uint8_t version;
     uint8_t enabled;
     char name[EQ_STATE_NAME_MAX + 1];
-    float bands[EQ_BANDS * 3];  /* freq, q, gain per band */
+    float bands[EQ_BANDS * 3];  /* frequency, width and gain of each band */
 } eq_state_blob_t;
 
+/* Everything the settings memory keeps track of. */
 struct eq_state_t {
     eq_processor_t *eq;
-    portMUX_TYPE lock;                  /* guards name */
-    char name[EQ_STATE_NAME_MAX + 1];
-    eq_state_blob_t saved;              /* what NVS currently holds */
-    eq_state_blob_t pending;            /* snapshot from the previous check */
+    portMUX_TYPE lock;                  /* protects `name` */
+    char name[EQ_STATE_NAME_MAX + 1];   /* preset in use ("" = changed by hand) */
+    eq_state_blob_t saved;              /* what flash holds right now */
+    eq_state_blob_t pending;            /* the unsaved settings seen at the previous check */
     bool havePending;
-    esp_timer_handle_t timer;
+    esp_timer_handle_t timer;           /* runs the check every 2 seconds */
 };
 
+/* Creates the settings memory for the given equalizer. */
 eq_state_t *eq_state_create(eq_processor_t *eq)
 {
     if (!eq) return NULL;
@@ -46,6 +54,7 @@ eq_state_t *eq_state_create(eq_processor_t *eq)
     return st;
 }
 
+/* Copies the equalizer's current settings into a block. */
 static void snapshot(eq_state_t *st, eq_state_blob_t *out)
 {
     memset(out, 0, sizeof(*out));
@@ -63,6 +72,7 @@ static void snapshot(eq_state_t *st, eq_state_blob_t *out)
     }
 }
 
+/* Writes a settings block to flash. */
 static esp_err_t write_blob(const eq_state_blob_t *blob)
 {
     nvs_handle_t h;
@@ -74,8 +84,9 @@ static esp_err_t write_blob(const eq_state_blob_t *blob)
     return ret;
 }
 
-/* esp_timer task: save once the state differs from NVS and has not changed
- * since the previous check (i.e. the user stopped moving the slider). */
+/* The regular check (every 2 seconds). Saves the settings when they differ
+ * from what flash holds and have not changed since the previous check -
+ * that is, once the user has stopped moving the slider. */
 static void check_cb(void *arg)
 {
     eq_state_t *st = (eq_state_t *)arg;
@@ -102,6 +113,8 @@ static void check_cb(void *arg)
     st->havePending = true;
 }
 
+/* True if a block read from flash makes sense: the right version, real
+ * numbers, frequencies and widths above zero, and a properly ended name. */
 static bool blob_valid(const eq_state_blob_t *b)
 {
     if (b->version != STATE_VERSION) return false;
@@ -114,6 +127,8 @@ static bool blob_valid(const eq_state_blob_t *b)
     return memchr(b->name, '\0', sizeof(b->name)) != NULL;
 }
 
+/* Puts the saved settings back (or uses the flat defaults if nothing valid
+ * was saved) and starts the regular check. */
 esp_err_t eq_state_restore_and_start(eq_state_t *st)
 {
     if (!st) return ESP_ERR_INVALID_ARG;
@@ -140,7 +155,7 @@ esp_err_t eq_state_restore_and_start(eq_state_t *st)
         eq_state_set_name(st, "Flat");
         ESP_LOGI(TAG, "No stored EQ state, using defaults");
     }
-    /* Whatever is live now counts as saved; only later changes are written. */
+    /* What is in use now counts as saved; only later changes are written. */
     snapshot(st, &st->saved);
 
     const esp_timer_create_args_t args = {
@@ -155,6 +170,7 @@ esp_err_t eq_state_restore_and_start(eq_state_t *st)
     return ret;
 }
 
+/* Copies the name of the preset in use into `out`. */
 void eq_state_get_name(eq_state_t *st, char *out, size_t outSize)
 {
     if (!out || outSize == 0) return;
@@ -166,6 +182,7 @@ void eq_state_get_name(eq_state_t *st, char *out, size_t outSize)
     taskEXIT_CRITICAL(&st->lock);
 }
 
+/* Sets the name of the preset in use (cut to EQ_STATE_NAME_MAX). */
 void eq_state_set_name(eq_state_t *st, const char *name)
 {
     if (!st) return;
@@ -176,6 +193,7 @@ void eq_state_set_name(eq_state_t *st, const char *name)
     taskEXIT_CRITICAL(&st->lock);
 }
 
+/* True if a preset name is allowed (see eq_state.h). */
 bool eq_state_name_valid(const char *name)
 {
     if (!name) return false;
@@ -190,6 +208,8 @@ bool eq_state_name_valid(const char *name)
     return true;
 }
 
+/* Lists every saved preset as "name1,name2,...". Names that do not fit
+ * in `out` are left out. */
 void eq_state_list_presets(char *out, size_t outSize)
 {
     if (!out || outSize == 0) return;
@@ -214,6 +234,7 @@ void eq_state_list_presets(char *out, size_t outSize)
     nvs_release_iterator(it);
 }
 
+/* Deletes a saved preset from flash. */
 esp_err_t eq_state_delete_preset(const char *name)
 {
     if (!eq_state_name_valid(name)) return ESP_ERR_INVALID_ARG;

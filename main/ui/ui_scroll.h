@@ -4,42 +4,48 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Single-line display text that scrolls when it is wider than the display,
- * like the BlueBus CD53/MIR "party" scroll: hold the start, move one
- * character at a time, hold the end, start over. Text that fits is resent
- * every UI_SCROLL_REFRESH_MS so the radio cannot keep its own text up. */
+/* Scrolling text for one-line displays.
+ * Text that is too long for the display scrolls on the CD53 and MIR displays:
+ * the start stays still for a moment, then
+ * the text moves one character at a time, the end stays still for a moment,
+ * and it starts over. The part currently visible is called the "window".
+ * Text that fits is sent again every UI_SCROLL_REFRESH_MS, so the radio
+ * cannot keep its own text on the display.
+*/
 
-#define UI_SCROLL_TEXT_MAX 128
-#define UI_SCROLL_WIDTH_MAX 24
+#define UI_SCROLL_TEXT_MAX 128    /* longest text kept, including the end marker */
+#define UI_SCROLL_WIDTH_MAX 24    /* widest display supported, in characters */
 
-#define UI_SCROLL_STEP_MS 375        /* one character (BlueBus: 3 x 125 ms) */
-#define UI_SCROLL_START_HOLD_MS 2500 /* first window stays up this long */
-#define UI_SCROLL_END_HOLD_MS 1000   /* last window stays up this long */
-#define UI_SCROLL_REFRESH_MS 10000   /* text that fits: resend this often */
+#define UI_SCROLL_STEP_MS 375        /* time per character */
+#define UI_SCROLL_START_HOLD_MS 2500 /* the start of the text stays still this long */
+#define UI_SCROLL_END_HOLD_MS 1000   /* the end of the text stays still this long */
+#define UI_SCROLL_REFRESH_MS 10000   /* text that fits is sent again this often */
 
 typedef struct {
-    char text[UI_SCROLL_TEXT_MAX];
-    uint8_t length;
-    uint8_t width;      /* visible characters */
-    uint8_t index;      /* first character of the next window */
-    uint8_t shownIndex; /* first character of the window on screen */
-    bool due;           /* next window goes out on the next poll */
-    bool repeatDue;     /* resend the window on screen on the next poll */
-    uint32_t nextMs;
+    char text[UI_SCROLL_TEXT_MAX];   /* the full text */
+    uint8_t length;     /* its length */
+    uint8_t width;      /* how many characters the display shows */
+    uint8_t index;      /* where the next window starts in the text */
+    uint8_t shownIndex; /* where the window on the display now starts */
+    bool due;           /* send the next window at the next check, without waiting */
+    bool repeatDue;     /* send the window on the display again at the next check */
+    uint32_t nextMs;    /* when the next window is due */
 } ui_scroll_t;
 
+/* Prepares an empty scroll for a display `width` characters wide. */
 void ui_scroll_init(ui_scroll_t *s, uint8_t width);
-/* Replaces the text and restarts from its start. Returns false (and keeps
- * the scroll position) when the text is the same. */
+/* Replaces the text and starts from the beginning. If the text is the same
+ * as before, nothing changes and it returns false. */
 bool ui_scroll_set_text(ui_scroll_t *s, const char *text);
+/* True if there is no text. */
 bool ui_scroll_is_empty(const ui_scroll_t *s);
-/* Restarts from the first window, sent on the next poll. */
+/* Starts again from the beginning of the text at the next check. */
 void ui_scroll_restart(ui_scroll_t *s);
-/* Sends the window that is on screen again on the next poll, without moving
- * the scroll on (the radio drew over it). */
+/* Sends the window that is on the display again at the next check, without
+ * moving on (used when the radio has written over it). */
 void ui_scroll_repeat(ui_scroll_t *s);
-/* Fills out (at least width + 1 bytes) with the window to send now. Returns
- * false when nothing is due. */
+/* Puts the window to send now into `out` (which must hold at least
+ * width + 1 characters). Returns false if nothing needs sending yet. */
 bool ui_scroll_poll(ui_scroll_t *s, uint32_t nowMs, char *out);
 
 #endif

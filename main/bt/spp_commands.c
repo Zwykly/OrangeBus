@@ -1,3 +1,13 @@
+/*
+ * Text commands from the Bluetooth debug app. Each line starts with the
+ * group it belongs to:
+ *   EQ...    equalizer
+ *   IBUS...  car-side settings and tests
+ *   LOG...   copying the log to the app
+ *   DEBUG... test commands, handled in app_debug.c
+ * Each command is answered with "OK...", "ERR..." or the requested value.
+ */
+
 #include "spp_private.h"
 #include <string.h>
 #include <stdio.h>
@@ -16,7 +26,7 @@
 
 #define TAG "SPP"
 
-/* Rozwiazanie numeru trybu UI na nazwe do odpowiedzi SPP */
+/* Readable name of a display setting, for replies. */
 static const char *ui_mode_str(uint8_t mode)
 {
     switch (mode) {
@@ -28,16 +38,17 @@ static const char *ui_mode_str(uint8_t mode)
     }
 }
 
-/* EQ commands:
- *   EQ:ON / EQ:OFF                  switch the processor
- *   EQ:<band>:<freq>:<q>:<gain>     set one band (marks the state "custom")
- *   EQ:SAVE:<name> / EQ:LOAD:<name> named presets in NVS
+/* Equalizer commands:
+ *   EQ:ON / EQ:OFF                  switch the equalizer on or off
+ *   EQ:<band>:<freq>:<q>:<gain>     set one band (the setting then counts as "custom")
+ *   EQ:SAVE:<name> / EQ:LOAD:<name> save / load a named preset in flash
  *   EQ:DEL:<name>                   delete a named preset
- *   EQ:NAME:<name>                  label the live bands (app applied a preset)
- *   EQ?                             band list "0:60:1.0:+0.0;1:..."
+ *   EQ:NAME:<name>                  name the current bands (the app applied one of its presets)
+ *   EQ?                             list of bands: "0:60:1.0:+0.0;1:..."
  *   EQ:STATE?                       "EQ:STATE=ON,PRESET=<name>"
  *   EQ:LIST?                        "EQ:LIST=<name>,<name>"
- * The live state (bands, on/off, preset name) is persisted by eq_state. */
+ * The current settings (bands, on/off, preset name) are saved automatically
+ * by eq_state, so they come back after power-off. */
 static void handle_eq_cmd(spp_server_t *spp, const char *cmd)
 {
     if (strcmp(cmd, "EQ:ON") == 0) {
@@ -90,8 +101,9 @@ static void handle_eq_cmd(spp_server_t *spp, const char *cmd)
         if (sscanf(cmd, "EQ:%d:%f:%f:%f", &idx, &freq, &q, &gain) == 4
             && idx >= 0 && idx < EQ_BANDS) {
             eq_processor_set_band(spp->eq, idx, freq, q, gain);
-            /* Hand edit: no preset describes the bands any more. The app sends
-             * EQ:NAME after the band lines when it applies a built-in preset. */
+            /* A band was changed by hand, so the bands no longer match any
+             * preset name. (When the app applies one of its own presets, it
+             * sends EQ:NAME after the bands.) */
             eq_state_set_name(spp->eqState, "");
             spp_send_response(spp, "OK\r\n");
             ESP_LOGD(TAG, "Band %d: %.0fHz Q%.1f %+.1fdB", idx, freq, q, gain);
@@ -114,7 +126,15 @@ static void handle_eq_cmd(spp_server_t *spp, const char *cmd)
     }
 }
 
-/* Obsluga komend IBUS: debug, TEL, CDC, CONFIG, SEND hex, zapytanie statusu */
+/* Car-side commands:
+ *   IBUS:DEBUG:ON|OFF           I-BUS debug mode (log instead of send)
+ *   IBUS:SNIFF:ON|ALL|OFF       bus logger (see ibus_sniff.c)
+ *   IBUS:TEL:...                pretend phone states, to test the car's displays
+ *   IBUS:CDC:PLAY|STOP          start or stop playback from our side
+ *   IBUS:CONFIG:...             change a setting (display, comfort, autoplay,
+ *                               track info layout, music-only mode)
+ *   IBUS:SEND:<hex>             send any message on the bus
+ *   IBUS?                       status summary */
 static void handle_ibus_cmd(spp_server_t *spp, const char *cmd)
 {
     if (strncmp(cmd, "IBUS:DEBUG:ON", 13) == 0) {
@@ -125,9 +145,10 @@ static void handle_ibus_cmd(spp_server_t *spp, const char *cmd)
         spp_send_response(spp, "OK:DEBUG_OFF\r\n");
     } else if (strcmp(cmd, "IBUS:SNIFF:ON") == 0 || strcmp(cmd, "IBUS:SNIFF:OFF") == 0
                || strcmp(cmd, "IBUS:SNIFF:ALL") == 0) {
-        /* Bus sniffer (CDC_BUS log tag): ON = CDC and audio-routing frames,
-         * ALL = every frame. Persisted so it also covers the next boot; the
-         * lines reach SPP only with LOG:ON. */
+        /* Bus logger (log lines marked CDC_BUS): ON = CD changer and audio
+         * messages, ALL = every message. The setting is saved, so it also
+         * works right from the next start-up. The lines reach the app only
+         * with LOG:ON. */
         uint8_t level = (strcmp(cmd, "IBUS:SNIFF:ALL") == 0) ? 2
                       : (strcmp(cmd, "IBUS:SNIFF:ON") == 0) ? 1 : 0;
         ibus_config_set(spp->config, "ibus_sniff", level);
@@ -216,8 +237,9 @@ static void handle_ibus_cmd(spp_server_t *spp, const char *cmd)
             spp_send_response(spp, resp);
         }
     } else if (strncmp(cmd, "IBUS:CONFIG:MEDIA_ONLY:", 23) == 0) {
-        /* 1 = no hands-free profile: calls and the voice assistant use the
-         * phone's own mic. Saved, and applied to the phone link at once. */
+        /* 1 = music only, no hands-free: calls and the voice assistant use
+         * the phone's own microphone. Saved, and applied to the phone right
+         * away. */
         const char *arg = cmd + 23;
         if ((arg[0] != '0' && arg[0] != '1') || arg[1] != '\0') {
             spp_send_response(spp, "ERR\r\n");
@@ -267,7 +289,8 @@ static void handle_ibus_cmd(spp_server_t *spp, const char *cmd)
     }
 }
 
-/* Maps E/W/I/D/V/N (or the full level name) to an esp_log level. */
+/* Turns a log level letter (N none, E errors, W warnings, I info, D debug,
+ * V verbose - or a word starting with one of them) into a log level. */
 static bool parse_log_level(const char *s, esp_log_level_t *out)
 {
     switch (s[0]) {
@@ -281,13 +304,14 @@ static bool parse_log_level(const char *s, esp_log_level_t *out)
     }
 }
 
-/* Log mirror commands (runtime only, off again after a disconnect):
- *   LOG:ON / LOG:OFF            copy every ESP_LOGx line to this SPP client
- *   LOG:LEVEL:<lvl>             esp_log_level_set("*") - N/E/W/I/D/V
- *   LOG:LEVEL:<tag>:<lvl>       level of one tag (e.g. LOG:LEVEL:IBUS:W)
+/* Log commands (not saved; LOG:ON is switched off again when the app
+ * disconnects):
+ *   LOG:ON / LOG:OFF            copy every log line to this app
+ *   LOG:LEVEL:<lvl>             how much detail to log, for everything (N/E/W/I/D/V)
+ *   LOG:LEVEL:<tag>:<lvl>       the same for one part only (e.g. LOG:LEVEL:IBUS:W)
  *   LOG?                        "LOG=ON,DROPPED=<n>"
- * The level also applies to the UART console. Levels above
- * CONFIG_LOG_MAXIMUM_LEVEL (INFO in this build) are compiled out. */
+ * The level also applies to the wired console. This build does not contain
+ * anything more detailed than INFO, so D and V show nothing extra. */
 static void handle_log_cmd(spp_server_t *spp, const char *cmd)
 {
     if (strcmp(cmd, "LOG:ON") == 0) {
@@ -332,7 +356,8 @@ static void handle_log_cmd(spp_server_t *spp, const char *cmd)
     }
 }
 
-/* Punkt wejsciowy parsera komend - rozdziela linie EQ, IBUS, LOG i DEBUG */
+/* Handles one command line: passes it to the EQ, IBUS, LOG or DEBUG group.
+ * "DEBUG?" is a short way of writing "DEBUG:HELP". */
 void spp_process_line(spp_server_t *spp, const char *line)
 {
     if (strncmp(line, "EQ", 2) == 0) {

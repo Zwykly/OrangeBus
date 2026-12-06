@@ -1,3 +1,12 @@
+/*
+ * Bluetooth hands-free link (HFP).
+ *
+ * Makes the car a hands-free kit for the phone: follows the call state,
+ * receives the caller's number, answers and ends calls, starts the voice
+ * assistant, and carries the call sound (phone -> car speakers, microphone
+ * -> phone). Music is paused during a call and resumed afterwards.
+ */
+
 #include "hfp_client.h"
 #include <stdlib.h>
 #include <string.h>
@@ -13,25 +22,28 @@
 
 struct hfp_client_t {
     orangebus_hfp_state_t state;
-    esp_bd_addr_t peer_bda;
-    bool slc;                               /* service level connection up */
-    esp_hf_call_status_t call_ind;          /* last +CIEV call indicator */
-    esp_hf_call_setup_status_t setup_ind;   /* last +CIEV callsetup indicator */
-    bool sco_open;
-    bool sco_is_msbc;
-    bool a2dp_was_playing;
-    bool vra_active;
-    bool enabled;                           /* false = media-only mode (profile deinitialised) */
+    esp_bd_addr_t peer_bda;                 /* the connected phone's address */
+    bool slc;                               /* the hands-free link to the phone is up */
+    esp_hf_call_status_t call_ind;          /* the phone's last "call in progress" report */
+    esp_hf_call_setup_status_t setup_ind;   /* the phone's last "call being set up" report (ringing, dialling) */
+    bool sco_open;                          /* call sound is flowing between phone and car */
+    bool sco_is_msbc;                       /* the call sound is wide-band (16 kHz) rather than 8 kHz */
+    bool a2dp_was_playing;                  /* music was playing when the call started, so resume it after */
+    bool vra_active;                        /* the phone's voice assistant is listening */
+    bool enabled;                           /* false = music-only mode (hands-free switched off) */
     bool registered;                        /* hfp_client_register_callbacks has run */
-    char caller_id[33];
+    char caller_id[33];                     /* the caller's number */
     audio_output_t *audio;
     avrcp_controller_t *avrcp;
     a2dp_sink_t *a2dp;
 };
 
+/* The one hands-free link. A global because Bluetooth calls us without
+ * passing any pointer of ours. */
 static hfp_client_t *s_instance = NULL;
 
-/* Callback przekazujacy przychodzace dane audio SCO do wyjscia audio */
+/* Called by Bluetooth with call sound from the phone; passes it to the
+ * audio output (the car speakers). */
 static void hfp_audio_recv_cb(const uint8_t *data, uint32_t len)
 {
     if (s_instance) {
@@ -39,7 +51,8 @@ static void hfp_audio_recv_cb(const uint8_t *data, uint32_t len)
     }
 }
 
-/* Callback pobierajacy dane audio SCO do wyslania ze zrodla audio */
+/* Called by Bluetooth when it needs microphone sound to send to the phone.
+ * Sends silence if nothing is set up. */
 static uint32_t hfp_audio_send_cb(uint8_t *data, uint32_t len)
 {
     if (s_instance) {
@@ -49,12 +62,15 @@ static uint32_t hfp_audio_send_cb(uint8_t *data, uint32_t len)
     return len;
 }
 
+/* True for the states that count as "in a call" (ringing, dialling or
+ * talking). */
 static bool state_in_call(orangebus_hfp_state_t s)
 {
     return s == ORANGEBUS_HFP_INCOMING || s == ORANGEBUS_HFP_OUTGOING || s == ORANGEBUS_HFP_ACTIVE;
 }
 
-/* A call started: pause the music and bring the call audio to us. */
+/* A call started: pause the music and ask the phone to send the call sound
+ * to us. */
 static void on_call_start(hfp_client_t *hf)
 {
     hf->a2dp_was_playing = (a2dp_sink_get_state(hf->a2dp) == ORANGEBUS_A2DP_PLAYING);
@@ -66,7 +82,9 @@ static void on_call_start(hfp_client_t *hf)
     }
 }
 
-/* The call is over (ended, rejected, missed or the phone disconnected). */
+/* The call is over (ended, rejected, missed or the phone disconnected):
+ * close the call sound, switch the audio back to music and resume the music
+ * if it was playing before. */
 static void on_call_end(hfp_client_t *hf)
 {
     hf->caller_id[0] = '\0';
@@ -81,10 +99,12 @@ static void on_call_end(hfp_client_t *hf)
     ESP_LOGI(TAG, "Call ended");
 }
 
-/* The state is derived from the phone's indicators rather than from single
- * events, so it does not depend on the order in which the phone sends RING,
- * +CIEV and the SCO events (an open SCO link must never hide a ringing call -
- * the MFL button would then end the call instead of answering it). */
+/* Works out the call state from everything the phone has reported so far,
+ * rather than reacting to single events. Different phones send their
+ * reports ("ringing", "call set-up", "call sound open"...) in different
+ * orders, and the result must be the same either way. In particular, open
+ * call sound must never hide a ringing call - otherwise the steering-wheel
+ * button would end the call instead of answering it. */
 static void update_state(hfp_client_t *hf)
 {
     orangebus_hfp_state_t prev = hf->state;
@@ -112,7 +132,9 @@ static void update_state(hfp_client_t *hf)
     }
 }
 
-/* Glowny callback zdarzen klienta HFP (polaczenie, SCO, rozmowy, CLIP, BVRA) */
+/* Called by Bluetooth for hands-free events: phone connected or
+ * disconnected, call sound opened or closed, ringing, caller number, call
+ * state reports, voice assistant on/off. */
 static void hfp_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_t *param)
 {
     hfp_client_t *hf = s_instance;
@@ -127,7 +149,8 @@ static void hfp_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param
             memcpy(hf->peer_bda, param->conn_stat.remote_bda, sizeof(esp_bd_addr_t));
             ESP_LOGI(TAG, "HFP Connected");
             if (!__atomic_load_n(&hf->enabled, __ATOMIC_ACQUIRE)) {
-                /* Media-only was switched on while this link was coming up. */
+                /* Music-only mode was switched on while this phone was
+                 * connecting: disconnect it again. */
                 esp_hf_client_disconnect(hf->peer_bda);
             }
         } else if (state == ESP_HF_CLIENT_CONNECTION_STATE_DISCONNECTED) {
@@ -138,8 +161,8 @@ static void hfp_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param
             hf->setup_ind = ESP_HF_CALL_SETUP_STATUS_IDLE;
             ESP_LOGI(TAG, "HFP Disconnected");
             if (!__atomic_load_n(&hf->enabled, __ATOMIC_ACQUIRE)) {
-                /* Second half of hfp_client_set_enabled(false): with the
-                 * link gone, remove the profile (and its SDP record). */
+                /* Second step of hfp_client_set_enabled(false): now that
+                 * the phone is disconnected, stop offering hands-free. */
                 esp_hf_client_deinit();
             }
         }
@@ -160,8 +183,9 @@ static void hfp_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param
             ESP_LOGI(TAG, "SCO Audio Open (CVSD 8kHz)");
         } else if (audio_state == ESP_HF_CLIENT_AUDIO_STATE_DISCONNECTED) {
             hf->sco_open = false;
-            /* Back to 44.1 kHz, or A2DP stays silent after a voice-assistant
-             * session or a call moved to the handset. */
+            /* Switch the audio back to music (44.1 kHz). Otherwise music
+             * stays silent after using the voice assistant, or after a
+             * call was moved to the phone's own speaker. */
             audio_output_switch_a2dp(hf->audio);
             ESP_LOGI(TAG, "SCO Audio Closed");
         }
@@ -170,7 +194,8 @@ static void hfp_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param
     }
     case ESP_HF_CLIENT_RING_IND_EVT:
         ESP_LOGI(TAG, "HFP Ring!");
-        /* Phones send +CIEV callsetup=1 before RING; fall back to RING alone. */
+        /* Phones normally report "incoming call" before they ring. If one
+         * did not, treat the ring itself as an incoming call. */
         if (hf->call_ind != ESP_HF_CALL_STATUS_CALL_IN_PROGRESS
             && hf->setup_ind != ESP_HF_CALL_SETUP_STATUS_INCOMING) {
             hf->setup_ind = ESP_HF_CALL_SETUP_STATUS_INCOMING;
@@ -209,7 +234,9 @@ static void hfp_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param
     }
 }
 
-/* Konstruktor klienta HFP - alokuje strukture i wiaze z audio, AVRCP i A2DP */
+/* Creates the hands-free link, connected to the audio output, the music
+ * remote control and the music link. Returns NULL if there is not enough
+ * memory. */
 hfp_client_t *hfp_client_create(audio_output_t *audio, avrcp_controller_t *avrcp, a2dp_sink_t *a2dp)
 {
     hfp_client_t *hf = calloc(1, sizeof(hfp_client_t));
@@ -226,14 +253,15 @@ void hfp_client_destroy(hfp_client_t *hf)
     if (hf) free(hf);
 }
 
-/* Init is intentionally minimal: allocation happens in create, stack
- * registration in register_callbacks; kept as a checked no-op for API symmetry. */
+/* Nothing to do here: memory is set up in hfp_client_create and Bluetooth
+ * in hfp_client_register_callbacks. Kept so every part starts the same way. */
 esp_err_t hfp_client_init(hfp_client_t *hf)
 {
     if (!hf) return ESP_ERR_INVALID_ARG;
     return ESP_OK;
 }
 
+/* Current call state. */
 orangebus_hfp_state_t hfp_client_get_state(const hfp_client_t *hf)
 {
     if (!hf) {
@@ -243,11 +271,13 @@ orangebus_hfp_state_t hfp_client_get_state(const hfp_client_t *hf)
     return hf->state;
 }
 
+/* Direct access to the call state. */
 orangebus_hfp_state_t *hfp_client_get_state_ptr(hfp_client_t *hf)
 {
     return hf ? &hf->state : NULL;
 }
 
+/* Readable name of a call state, for logs. */
 const char *hfp_client_state_str(orangebus_hfp_state_t state)
 {
     switch (state) {
@@ -260,6 +290,7 @@ const char *hfp_client_state_str(orangebus_hfp_state_t state)
     }
 }
 
+/* The caller's number ("" if unknown). */
 const char *hfp_client_get_caller_id(const hfp_client_t *hf)
 {
     if (!hf) {
@@ -269,11 +300,13 @@ const char *hfp_client_get_caller_id(const hfp_client_t *hf)
     return hf->caller_id;
 }
 
+/* True while the voice assistant is listening. */
 bool hfp_client_is_vra_active(const hfp_client_t *hf)
 {
     return hf ? hf->vra_active : false;
 }
 
+/* Answers the call, if the phone is ringing. */
 void hfp_client_answer(hfp_client_t *hf)
 {
     if (hf && hf->state == ORANGEBUS_HFP_INCOMING) {
@@ -281,6 +314,7 @@ void hfp_client_answer(hfp_client_t *hf)
     }
 }
 
+/* Rejects a ringing call, or ends a call in progress or being dialled. */
 void hfp_client_reject(hfp_client_t *hf)
 {
     if (!hf) return;
@@ -290,6 +324,7 @@ void hfp_client_reject(hfp_client_t *hf)
     }
 }
 
+/* Calls the last dialled number again. */
 void hfp_client_redial(hfp_client_t *hf)
 {
     if (hf && hf->state >= ORANGEBUS_HFP_CONNECTED) {
@@ -297,6 +332,7 @@ void hfp_client_redial(hfp_client_t *hf)
     }
 }
 
+/* Disconnects the hands-free link, if connected. */
 void hfp_client_disconnect(hfp_client_t *hf)
 {
     if (!hf || !hf->slc) return;
@@ -304,6 +340,8 @@ void hfp_client_disconnect(hfp_client_t *hf)
     ESP_LOGI(TAG, "HFP disconnect: %s", esp_err_to_name(ret));
 }
 
+/* Asks the given phone to connect for calls (not in music-only mode, and
+ * not if already connected). */
 void hfp_client_connect(hfp_client_t *hf, const uint8_t bda[6])
 {
     if (!hf || !bda || hf->slc || !hfp_client_is_enabled(hf)) return;
@@ -313,6 +351,7 @@ void hfp_client_connect(hfp_client_t *hf, const uint8_t bda[6])
     ESP_LOGI(TAG, "HFP connect: %s", esp_err_to_name(ret));
 }
 
+/* Starts the phone's voice assistant, or stops it if it is listening. */
 void hfp_client_toggle_voice_recognition(hfp_client_t *hf)
 {
     if (!hf || hf->state < ORANGEBUS_HFP_CONNECTED) return;
@@ -323,15 +362,18 @@ void hfp_client_toggle_voice_recognition(hfp_client_t *hf)
     }
 }
 
+/* False in music-only mode. */
 bool hfp_client_is_enabled(const hfp_client_t *hf)
 {
     return hf ? __atomic_load_n(&hf->enabled, __ATOMIC_ACQUIRE) : false;
 }
 
-/* Turning the profile off has to remove its SDP record too, or the phone keeps
- * paging us for HFP and routes calls here anyway. esp_hf_client_deinit does
- * that, but only once the link is down: a connected phone is dropped first and
- * the deinit follows from the DISCONNECTED event in hfp_client_cb. */
+/* Switches hands-free on or off (music-only mode).
+ * Switching off must also stop us advertising hands-free to phones, or the
+ * phone keeps trying to connect for calls and sends calls to us anyway.
+ * esp_hf_client_deinit does that, but only once no phone is connected. So a
+ * connected phone is disconnected first, and the rest happens when the
+ * "disconnected" event arrives in hfp_client_cb. */
 void hfp_client_set_enabled(hfp_client_t *hf, bool enabled)
 {
     if (!hf) return;
@@ -350,8 +392,9 @@ void hfp_client_set_enabled(hfp_client_t *hf, bool enabled)
     }
 }
 
-/* Rejestruje callbacki HFP i inicjalizuje klienta (pominiete w trybie media-only).
- * The data callbacks are kept by Bluedroid across deinit/init. */
+/* Connects the hands-free part to Bluetooth and starts it, unless music-only
+ * mode is on. The sound callbacks stay registered even if hands-free is
+ * later switched off and on again. */
 esp_err_t hfp_client_register_callbacks(hfp_client_t *hf)
 {
     if (!hf) return ESP_ERR_INVALID_ARG;

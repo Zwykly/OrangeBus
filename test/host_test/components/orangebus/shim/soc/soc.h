@@ -1,5 +1,5 @@
-/* Test shim: register writes go to the fake GPIO block of the tests
- * (test_support.c) instead of a memory address. */
+/* For the tests only: when the firmware switches a pin directly, the change
+ * goes to the tests' fake pins (test_support.c) instead of the chip. */
 #pragma once
 
 #include <stdint.h>

@@ -3,14 +3,17 @@
 
 #include "app_private.h"
 
-/* DEBUG:* commands sent by the phone over SPP. The SPP task only queues the
- * line; app_debug_poll() runs it on ibus_task, the same context as the real
- * I-BUS handlers, so the emulators and UIs never see two tasks at once.
- * Send "DEBUG:HELP" (or "DEBUG?") for the list. */
+/* Test commands ("DEBUG:...") sent from the debug app on a phone, over the
+ * Bluetooth serial link (SPP).
+ * The Bluetooth side only puts each command in a waiting list.
+ * app_debug_poll() then runs it inside the car loop, the same place real car
+ * messages are handled, so the two can never interfere with each other.
+ * Send "DEBUG:HELP" (or "DEBUG?") to get the list of commands. */
 
-/* Creates the queue and registers the SPP handler. Call before btReady. */
+/* Prepares the waiting list and connects it to the Bluetooth debug link.
+ * Call before Bluetooth is marked ready. */
 void app_debug_init(ibus_ctx_t *ic);
-/* Runs every queued command. ibus_task only. */
+/* Runs every waiting command. Call from the car loop only. */
 void app_debug_poll(ibus_ctx_t *ic);
 
 #endif

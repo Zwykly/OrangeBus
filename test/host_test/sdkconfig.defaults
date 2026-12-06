@@ -3,5 +3,5 @@ CONFIG_IDF_TARGET_LINUX=y
 CONFIG_UNITY_ENABLE_IDF_TEST_RUNNER=n
 CONFIG_UNITY_ENABLE_FIXTURE=y
 CONFIG_LOG_DEFAULT_LEVEL_NONE=y
-# Same tick as the firmware: ms timing is quantized to 10 ms.
+# Same clock step as the firmware: all timings are rounded to 10 ms.
 CONFIG_FREERTOS_HZ=100

@@ -1,3 +1,10 @@
+/*
+ * Starts the Bluetooth hardware and sets how phones see and pair with us
+ * (name "BMW-OrangeBus", PIN 1234 for old phones, no confirmation needed on
+ * new ones). The music, call and debug connections are started by their
+ * own files afterwards.
+ */
+
 #include "bt_manager.h"
 #include "esp_log.h"
 #include "esp_bt.h"
@@ -8,7 +15,9 @@
 
 #define TAG "BT_MGR"
 
-/* Callback zdarzen GAP Bluetooth (autoryzacja, PIN, SSP, zmiana trybu) */
+/* Called by Bluetooth for pairing events: pairing finished, a phone asks
+ * for the PIN, a phone asks to confirm a code, or the link changed its
+ * power-saving mode. */
 static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
 {
     switch (event) {
@@ -21,6 +30,8 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
         break;
     case ESP_BT_GAP_PIN_REQ_EVT:
         ESP_LOGI(TAG, "PIN req, min_16_digit: %d", param->pin_req.min_16_digit);
+        /* Old-style pairing with a PIN. Normally we answer 1234; if the
+         * phone insists on a 16-digit PIN we answer all zeros. */
         if (param->pin_req.min_16_digit) {
             esp_bt_pin_code_t pin_code = {0};
             esp_bt_gap_pin_reply(param->pin_req.bda, true, 16, pin_code);
@@ -31,11 +42,14 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
         }
         break;
     case ESP_BT_GAP_CFM_REQ_EVT:
+        /* Modern pairing: the phone shows a 6-digit code. We have no screen
+         * to compare it on, so we simply accept. */
         ESP_LOGI(TAG, "SSP confirm: %06" PRIu32, param->cfm_req.num_val);
         esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
         break;
     case ESP_BT_GAP_MODE_CHG_EVT:
-        /* Debug level: see bt_manager_init on the sniff/log feedback loop. */
+        /* Logged only at debug level - see the note in bt_manager_init about
+         * the endless logging loop. */
         ESP_LOGD(TAG, "Mode change: %d", param->mode_chg.mode);
         break;
     default:
@@ -43,12 +57,16 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
     }
 }
 
-/* Inicjalizuje menedzera Bluetooth: kontroler, Bluedroid, nazwe urzadzenia i bezpieczenstwo.
- * NVS must already be initialised (app_run does it before the I-BUS start). */
+/* Starts Bluetooth: the radio hardware, the Bluetooth software (Bluedroid),
+ * our name and the pairing rules. The flash storage must already be ready
+ * (app_run prepares it first), because the list of paired phones is kept
+ * there. */
 esp_err_t bt_manager_init(void)
 {
     esp_err_t ret;
 
+    /* We only use classic Bluetooth, so give the memory reserved for
+     * Bluetooth Low Energy back. */
     ESP_LOGI(TAG, "[1/5] Release BLE memory...");
     ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_BLE));
 
@@ -60,6 +78,7 @@ esp_err_t bt_manager_init(void)
         return ret;
     }
 
+    /* Keep the Bluetooth radio fully awake for steady audio. */
     esp_bt_sleep_disable();
     ret = esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT);
     if (ret != ESP_OK) {
@@ -81,20 +100,23 @@ esp_err_t bt_manager_init(void)
         return ret;
     }
 
-    /* Every sniff/unsniff logs a few BT_HCI warnings and a mode change. With
-     * LOG:ON those lines go out over SPP on the same link, the outgoing data
-     * pulls the link out of sniff, which logs again: ~50 mode changes/s seen
-     * in the car while the phone was idle. Keep these traces off by default
-     * (LOG:LEVEL:BT_HCI:W brings them back). */
+    /* Each time the phone link enters or leaves its power-saving mode, a few
+     * warnings are logged. With LOG:ON, log lines are sent to the phone over
+     * that same link - which wakes the link up, which logs again, and so on.
+     * In the car this caused about 50 mode changes per second while the
+     * phone was idle. So these messages are hidden by default
+     * (LOG:LEVEL:BT_HCI:W shows them again). */
     esp_log_level_set("BT_HCI", ESP_LOG_ERROR);
 
     ESP_LOGI(TAG, "[4/5] Set device name + security...");
     esp_bt_gap_set_device_name("BMW-OrangeBus");
     esp_bt_gap_register_callback(gap_cb);
 
+    /* We have no screen or keyboard, so pairing needs no input from us. */
     esp_bt_io_cap_t iocap = ESP_BT_IO_CAP_NONE;
     esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &iocap, sizeof(uint8_t));
 
+    /* Fixed PIN 1234 for phones that use old-style pairing. */
     esp_bt_pin_type_t pin_type = ESP_BT_PIN_TYPE_FIXED;
     esp_bt_pin_code_t pin_code;
     pin_code[0] = '1'; pin_code[1] = '2'; pin_code[2] = '3'; pin_code[3] = '4';

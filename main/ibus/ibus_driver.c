@@ -1,3 +1,12 @@
+/*
+ * I-BUS driver: receiving.
+ *
+ * Bytes from the car arrive one by one over a serial port (9600 baud, even
+ * parity). This file collects them into complete messages, checks each one,
+ * throws away our own messages coming back to us, and calls the right
+ * handler for the rest.
+ */
+
 #include "ibus.h"
 #include "ibus_private.h"
 #include <stdlib.h>
@@ -12,24 +21,28 @@
 
 #define TAG "IBUS"
 
-/* Minimum IBUS length field: DST + CMD + CRC. The packet builder uses
- * len = 3 + dataLen, so 3 is a valid zero-payload frame (CODE_REVIEW 1.4). */
+/* Smallest possible value of the length byte: destination + command +
+ * checksum, i.e. a message with no data. */
 #define IBUS_MIN_LEN_FIELD 3
 #define IBUS_MAX_LEN_FIELD (ORANGEBUS_IBUS_MAX_PKT - 2)
-/* Smallest complete frame on the wire: SRC + LEN + DST + CMD + CRC. */
+/* Smallest complete message: source + length + destination + command +
+ * checksum. */
 #define IBUS_MIN_FRAME_LEN 5
-/* A gap longer than this between two bytes means the previous frame was
- * cut short - start assembling a new one. */
+/* Bytes of one message follow each other closely. A pause longer than this
+ * means the message was cut off, so we start over with the next byte. */
 #define IBUS_RX_INTER_BYTE_TIMEOUT_MS 50
-/* Minimum spacing of the "RX errors" warning. */
+/* Receive errors are written to the log at most this often. */
 #define IBUS_RX_REPORT_MS 10000
 
+/* True if the length byte has a possible value. */
 static bool ibus_len_field_valid(uint8_t pktLen)
 {
     return pktLen >= IBUS_MIN_LEN_FIELD && pktLen <= IBUS_MAX_LEN_FIELD;
 }
 
-/* Drop the oldest byte and keep the remainder for resync. */
+/* Throws away the first byte received and keeps the rest. Used when the
+ * bytes so far do not form a valid message: the real start of a message
+ * may be one of the later bytes. */
 static void ibus_resync_shift(ibus_t *ibus)
 {
     if (ibus->rxLen <= 1) {
@@ -40,6 +53,7 @@ static void ibus_resync_shift(ibus_t *ibus)
     ibus->rxLen--;
 }
 
+/* Checksum of a message: all bytes combined with XOR. */
 uint8_t ibus_crc(const uint8_t *buf, uint8_t len)
 {
     uint8_t ck = 0;
@@ -49,6 +63,7 @@ uint8_t ibus_crc(const uint8_t *buf, uint8_t len)
     return ck;
 }
 
+/* Calls the handler registered for this type of message, if there is one. */
 static void dispatch_event(ibus_t *ibus, orangebus_ibus_event_t event, uint8_t *data, uint8_t len)
 {
     if (event < ORANGEBUS_IBUS_EVT_COUNT && ibus->callbacks[event] != NULL) {
@@ -56,8 +71,8 @@ static void dispatch_event(ibus_t *ibus, orangebus_ibus_event_t event, uint8_t *
     }
 }
 
-/* Decodes one valid, CRC-checked frame from another module and fires the
- * matching application event. Frame layout: SRC LEN DST CMD DATA... CRC */
+/* Looks at a valid message from another module (source, length,
+ * destination, command, data, checksum) and decides which handler gets it. */
 static void process_packet(ibus_t *ibus, uint8_t *pkt, uint8_t len)
 {
     if (!ibus || !pkt) return;
@@ -65,7 +80,7 @@ static void process_packet(ibus_t *ibus, uint8_t *pkt, uint8_t len)
     uint8_t src = pkt[ORANGEBUS_IBUS_PKT_SRC];
     uint8_t dst = pkt[ORANGEBUS_IBUS_PKT_DST];
     uint8_t cmd = pkt[ORANGEBUS_IBUS_PKT_CMD];
-    /* Payload excludes the trailing CRC byte. */
+    /* The data part, without the checksum at the end. */
     uint8_t dataLen = len - IBUS_MIN_FRAME_LEN;
     uint8_t *data = &pkt[ORANGEBUS_IBUS_PKT_DB1];
 
@@ -75,29 +90,32 @@ static void process_packet(ibus_t *ibus, uint8_t *pkt, uint8_t len)
     }
 
     if (dst == ORANGEBUS_IBUS_DEV_CDC && cmd == ORANGEBUS_IBUS_CMD_MOD_STATUS_REQ) {
-        /* "Are you there?" ping for the CD changer (radio: 68 03 18 01 72).
-         * Answered straight from the driver - it needs no application state,
-         * and the radio drops a CD changer that is slow to answer. */
+        /* The radio asks "CD changer, are you there?" (68 03 18 01 72).
+         * We answer right here, without waiting for the rest of the
+         * application, because the radio forgets a changer that answers
+         * slowly. */
         ibus_send_module_status(ibus, ORANGEBUS_IBUS_DEV_CDC, src, ORANGEBUS_IBUS_MOD_STATUS_READY);
         dispatch_event(ibus, ORANGEBUS_IBUS_EVT_CDC_PING, data, dataLen);
     } else if (src == ORANGEBUS_IBUS_DEV_RAD && dst == ORANGEBUS_IBUS_DEV_CDC
                && cmd == ORANGEBUS_IBUS_CMD_CDC_REQUEST) {
-        /* Every CD changer command: status poll, play, stop, track change... */
+        /* Any command for the CD changer: status, play, stop, track
+         * change... */
         if (dataLen > 0) {
             dispatch_event(ibus, ORANGEBUS_IBUS_EVT_CDC_REQUEST, data, dataLen);
         }
     } else if (src == ORANGEBUS_IBUS_DEV_RAD && dst == ORANGEBUS_IBUS_DEV_TEL
                && cmd == ORANGEBUS_IBUS_CMD_VOL_CTRL) {
-        /* Only the radio's volume steps for the telephone (it sends them
-         * while it is in phone mode), like BlueBus IBusHandleTELMessage.
-         * Steps to the DSP/amplifier are the radio's own volume: following
-         * them as well attenuated the music twice and could drift it to 0. */
+        /* Only volume changes the radio sends to the telephone (it does
+         * this while it is in phone mode). Volume changes sent to the amplifier are the
+         * radio's own music volume; following those as well would lower
+         * the music twice and could end up at silence. */
         dispatch_event(ibus, ORANGEBUS_IBUS_EVT_RAD_VOLUME, data, dataLen);
     } else if (src == ORANGEBUS_IBUS_DEV_RAD && dst == ORANGEBUS_IBUS_DEV_GT
                && cmd == ORANGEBUS_IBUS_CMD_GT_WRITE_TITLE && dataLen >= 1
                && data[0] == ORANGEBUS_IBUS_RAD_TITLE_CDC_MIR) {
-        /* The MIR radio drew its own CD text ("CD 7-..") over ours. Our
-         * frames use layout 0x40, so they never land here. */
+        /* The MIR radio wrote its own CD text ("CD 7-..") over ours. Our
+         * own text uses a different layout byte (0x40), so it never ends up
+         * here. */
         dispatch_event(ibus, ORANGEBUS_IBUS_EVT_RAD_CD_TEXT, data, dataLen);
     } else if (src == ORANGEBUS_IBUS_DEV_MFL) {
         if (cmd == ORANGEBUS_IBUS_MFL_CMD_BTN_PRESS) {
@@ -138,6 +156,7 @@ static void process_packet(ibus_t *ibus, uint8_t *pkt, uint8_t len)
     }
 }
 
+/* Creates the driver. Returns NULL if there is not enough memory. */
 ibus_t *ibus_create(ibus_config_t *config)
 {
     ibus_t *ibus = calloc(1, sizeof(ibus_t));
@@ -152,6 +171,7 @@ ibus_t *ibus_create(ibus_config_t *config)
     return ibus;
 }
 
+/* Stops the serial port and frees the driver. */
 void ibus_destroy(ibus_t *ibus)
 {
     if (ibus) {
@@ -165,11 +185,15 @@ void ibus_destroy(ibus_t *ibus)
     }
 }
 
+/* Sets up the serial port connected to the I-BUS: 9600 baud, 8 data bits,
+ * even parity, 1 stop bit. If this fails the rest of the device still runs,
+ * just without the car. */
 esp_err_t ibus_init(ibus_t *ibus)
 {
     if (!ibus) return ESP_ERR_INVALID_ARG;
-    /* Set before anything can fail: the power manager measures bus silence
-     * from here even when the UART is unavailable. */
+    /* Start the "time since the last message" clocks now, before anything
+     * can fail: the power control measures bus silence from here even if the
+     * serial port cannot be used. */
     ibus->lastRxFrameMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
     ibus->lastRadFrameMs = ibus->lastRxFrameMs;
 
@@ -211,8 +235,9 @@ esp_err_t ibus_init(ibus_t *ibus)
     }
 
     gpio_pullup_en((gpio_num_t)ORANGEBUS_IBUS_RX);
-    /* IDF enables parity and break detection by default but not framing
-     * errors; count those too (bad level/inversion shows up here first). */
+    /* Parity and break errors are reported by default, framing errors are
+     * not. We want those too: wrong signal levels or an inverted line show
+     * up there first. */
     uart_enable_intr_mask(ORANGEBUS_IBUS_UART_NUM, UART_FRM_ERR_INT_ENA_M);
 
     ibus->uart_installed = true;
@@ -222,6 +247,7 @@ esp_err_t ibus_init(ibus_t *ibus)
     return ESP_OK;
 }
 
+/* Sets the function to call when a message of the given type arrives. */
 void ibus_register_callback(ibus_t *ibus, orangebus_ibus_event_t event, orangebus_ibus_cb_t cb)
 {
     if (ibus && event < ORANGEBUS_IBUS_EVT_COUNT) {
@@ -229,8 +255,9 @@ void ibus_register_callback(ibus_t *ibus, orangebus_ibus_event_t event, orangebu
     }
 }
 
-/* RX overflow: buffered bytes are incomplete, start over. Echoes of our own
- * frames may have been dropped too, so stop waiting for them. */
+/* Bytes came in faster than we read them and some were lost. What we have
+ * collected is incomplete, so start over. Our own messages coming back may
+ * have been lost too, so stop waiting for them. */
 static void ibus_rx_overflow(ibus_t *ibus)
 {
     ibus->rxStats.overflows++;
@@ -240,9 +267,9 @@ static void ibus_rx_overflow(ibus_t *ibus)
     ibus_tx_forget_pending(ibus);
 }
 
-/* Drains pending UART events without blocking. Returns true when a data
- * event was seen. Overflow/buffer-full events reset the assembler so a noisy
- * bus cannot wedge the parser (CODE_REVIEW 3.3). */
+/* Handles every waiting serial port event (data arrived, errors) without
+ * waiting for new ones. Returns true if new data arrived. When data was lost
+ * we start over, so a noisy line can never leave us stuck. */
 static bool ibus_drain_events(ibus_t *ibus)
 {
     if (!ibus->uartQueue) return false;
@@ -273,8 +300,9 @@ static bool ibus_drain_events(ibus_t *ibus)
     return dataSeen;
 }
 
-/* Blocks up to timeout_ms for RX activity. Lets ibus_task sleep instead of
- * spinning on a fixed 10 ms poll while keeping 100 ms tick granularity. */
+/* Waits up to timeout_ms for new data from the car. This lets the car loop
+ * rest instead of checking over and over, and still wake up right away when
+ * something arrives. */
 bool ibus_wait_for_data(ibus_t *ibus, uint32_t timeout_ms)
 {
     if (!ibus || !ibus->uart_installed || !ibus->uartQueue) {
@@ -300,7 +328,8 @@ bool ibus_wait_for_data(ibus_t *ibus, uint32_t timeout_ms)
     return dataSeen;
 }
 
-/* Drops the first `count` bytes of the RX buffer and keeps the rest. */
+/* Removes the first `count` bytes collected (a finished message) and keeps
+ * the rest. */
 static void ibus_rx_consume(ibus_t *ibus, uint8_t count)
 {
     if (count >= ibus->rxLen) {
@@ -311,22 +340,23 @@ static void ibus_rx_consume(ibus_t *ibus, uint8_t count)
     ibus->rxLen -= count;
 }
 
-/* A complete, CRC-valid frame sits at the start of rxBuf: drop it if it is the
- * echo of our own transmission, otherwise hand it to the dispatcher. */
+/* A complete, valid message has been collected. If it is one of our own
+ * coming back, tick it off; otherwise pass it on to be handled. */
 static void ibus_rx_handle_frame(ibus_t *ibus, uint8_t frameLen, uint32_t now)
 {
-    /* Echo filter: the transceiver loops our own TX back on RX. */
+    /* We hear everything on the line, including our own messages. */
     if (ibus_tx_match_echo(ibus, ibus->rxBuf, frameLen)) {
         ibus->rxStats.echoes++;
         return;
     }
     ibus->rxStats.frames++;
-    /* Only other modules' frames count as bus activity: our own announce or
-     * replies must never keep the board powered. */
+    /* Only messages from other modules count as "the car is awake". Our own
+     * messages must never keep the board powered. */
     ibus->lastRxFrameMs = now;
 
     if (!ibus->firstFrameSeen) {
-        /* The bus is alive (the car woke up, or we booted into a running car). */
+        /* The car is awake (it just woke up, or we started in a running
+         * car). */
         ibus->firstFrameSeen = true;
         dispatch_event(ibus, ORANGEBUS_IBUS_EVT_FIRST_FRAME, NULL, 0);
     }
@@ -334,10 +364,10 @@ static void ibus_rx_handle_frame(ibus_t *ibus, uint8_t frameLen, uint32_t now)
     process_packet(ibus, ibus->rxBuf, frameLen);
 }
 
-/* Extracts as many frames as possible from the RX buffer. On a bad length or
- * CRC the first byte was not a real start-of-frame: drop it and re-scan the
- * remainder immediately, so a valid frame behind garbage is never stranded
- * waiting for the next byte. */
+/* Takes as many complete messages as possible out of the bytes collected.
+ * If the length or checksum is wrong, the first byte was not really the
+ * start of a message: drop it and look again right away, so a good message
+ * hiding behind some noise is handled at once. */
 static void ibus_rx_parse_buffer(ibus_t *ibus, uint32_t now)
 {
     while (ibus->rxLen >= 2) {
@@ -348,7 +378,7 @@ static void ibus_rx_parse_buffer(ibus_t *ibus, uint32_t now)
             continue;
         }
         uint8_t frameLen = lenField + 2;
-        if (ibus->rxLen < frameLen) return; /* wait for the rest of the frame */
+        if (ibus->rxLen < frameLen) return; /* the rest of the message has not arrived yet */
 
         uint8_t expectedCrc = ibus_crc(ibus->rxBuf, frameLen - 1);
         if (expectedCrc == ibus->rxBuf[frameLen - 1]) {
@@ -361,8 +391,8 @@ static void ibus_rx_parse_buffer(ibus_t *ibus, uint32_t now)
     }
 }
 
-/* Logs new RX errors at most every IBUS_RX_REPORT_MS, like BlueBus
- * UARTReportErrors + ERR_LEN/ERR_CHK/ERR_TMO. Silent while the line is clean. */
+/* Writes the receive errors since the last report to the log, at most once
+ * every IBUS_RX_REPORT_MS. Writes nothing while there are no errors. */
 static void ibus_rx_report_errors(ibus_t *ibus, uint32_t now)
 {
     if ((now - ibus->rxStatsLogMs) < IBUS_RX_REPORT_MS) return;
@@ -388,8 +418,10 @@ static void ibus_rx_report_errors(ibus_t *ibus, uint32_t now)
     ibus->rxStatsLogMs = now;
 }
 
-/* Reads everything the UART has buffered (without blocking - ibus_wait_for_data
- * does the waiting) and assembles CRC-checked I-BUS frames. */
+/* Reads everything received so far (it does not wait for more;
+ * ibus_wait_for_data does the waiting) and handles every complete message.
+ * Afterwards it resends any of our messages that did not come back, and
+ * reports receive errors. */
 void ibus_process(ibus_t *ibus)
 {
     if (!ibus) return;
@@ -402,8 +434,8 @@ void ibus_process(ibus_t *ibus)
     while ((readLen = uart_read_bytes(ORANGEBUS_IBUS_UART_NUM, chunk, sizeof(chunk), 0)) > 0) {
         uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
         ibus->rxStats.bytes += (uint32_t)readLen;
-        /* Long silence since the last byte: whatever is buffered is a broken
-         * frame, start over with this chunk. */
+        /* There was a long pause since the last byte, so what we had
+         * collected is a cut-off message. Start over with the new bytes. */
         if (ibus->rxLen > 0 && (now - ibus->rxLastByte) > IBUS_RX_INTER_BYTE_TIMEOUT_MS) {
             ibus->rxStats.timeouts++;
             ibus->rxLen = 0;
@@ -421,11 +453,11 @@ void ibus_process(ibus_t *ibus)
     ibus_rx_report_errors(ibus, drainStartMs);
 }
 
-/* Debug hook: runs a frame through the same dispatcher as real RX, as if
- * another module had sent it. Must be called from ibus_task (the handlers
- * are not thread safe). Nothing reaches the wire except the replies the
- * handlers would send anyway, and it does not count as bus activity, so it
- * cannot keep the board powered. */
+/* For testing: handles a made-up message exactly as if another module had
+ * sent it. Must be called from the car loop, because the handlers expect to
+ * run only there. The message itself is not sent; only the replies the
+ * handlers would normally send go out. It also does not count as "the car is
+ * awake", so it cannot keep the board powered. */
 void ibus_inject_packet(ibus_t *ibus, uint8_t src, uint8_t dst, uint8_t cmd, const uint8_t *data, uint8_t dataLen)
 {
     if (!ibus || dataLen > ORANGEBUS_IBUS_MAX_PKT - IBUS_MIN_FRAME_LEN) return;

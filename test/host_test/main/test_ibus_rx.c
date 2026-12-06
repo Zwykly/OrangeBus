@@ -1,5 +1,6 @@
-/* I-BUS receive side: frame assembly from UART chunks, resync after garbage,
- * timeouts, and which application event each frame turns into. */
+/* Tests for receiving I-BUS messages: putting messages together from the
+ * pieces the serial port delivers, recovering after garbled data, giving
+ * up on half messages, and what each message makes the device do. */
 #include "test_support.h"
 #include "unity_fixture.h"
 

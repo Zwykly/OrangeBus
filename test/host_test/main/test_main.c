@@ -1,6 +1,6 @@
-/* Unity runner. The FreeRTOS mock replaces the linux target's main(), so the
- * tests provide it (as in IDF's own host tests). Arguments follow Unity
- * fixture: -v lists every test, -g <group> / -n <name> filter. */
+/* Starts the tests. (The fake FreeRTOS takes away the usual start-up code,
+ * so the tests provide their own, as ESP-IDF's own tests do.) Options: -v
+ * lists every test as it runs, -g <group> or -n <name> runs only some. */
 #include "unity_fixture.h"
 
 static void run_all_tests(void)

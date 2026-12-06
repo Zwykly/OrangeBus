@@ -1,8 +1,9 @@
-/* Linux-target stand-in for ESP-IDF v6.0 driver/uart.h, used to generate the
- * CMock UART mock. The real header needs ESP32 SoC capabilities (SOC_UART_NUM,
- * clock sources) the linux target does not have, so it cannot be mocked as is.
- * Only what the firmware uses is declared; signatures and values match
- * esp_driver_uart/include/driver/uart.h and esp_hal_uart/include/hal/uart_types.h. */
+/* Simplified copy of ESP-IDF v6.0's driver/uart.h, used only to generate the
+ * fake serial port for the tests. The real file depends on details of the
+ * ESP32 chip (such as how many serial ports it has) that do not exist when
+ * the tests run on a computer. Only what the firmware uses is listed here,
+ * exactly as in esp_driver_uart/include/driver/uart.h and
+ * esp_hal_uart/include/hal/uart_types.h. */
 #pragma once
 
 #include <stdbool.h>
@@ -88,7 +89,7 @@ esp_err_t uart_driver_delete(uart_port_t uart_num);
 esp_err_t uart_param_config(uart_port_t uart_num, const uart_config_t *uart_config);
 esp_err_t uart_enable_intr_mask(uart_port_t uart_num, uint32_t enable_mask);
 esp_err_t _uart_set_pin6(uart_port_t uart_num, int tx_io_num, int rx_io_num, int rts_io_num, int cts_io_num, int dtr_io_num, int dsr_io_num);
-/* IDF selects the 5- or 7-argument form by argument count; the firmware uses 5. */
+/* ESP-IDF allows this call with 5 or 7 values; the firmware uses 5. */
 #define uart_set_pin(uart_num, tx, rx, rts, cts) _uart_set_pin6((uart_num), (tx), (rx), (rts), (cts), -1, -1)
 esp_err_t uart_wait_tx_done(uart_port_t uart_num, uint32_t ticks_to_wait);
 int uart_write_bytes(uart_port_t uart_num, const void *src, size_t size);

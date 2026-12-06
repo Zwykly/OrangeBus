@@ -1,3 +1,12 @@
+/*
+ * Test commands for the debug app on a phone.
+ *
+ * Each command arrives as a text line starting with "DEBUG:". Some commands
+ * only report state, some send real messages onto the car's I-BUS, and some
+ * pretend a car message arrived (without sending anything) so features can
+ * be tested on the bench without a car.
+ */
+
 #include "app_debug.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -27,15 +36,17 @@
 #include "freertos/task.h"
 
 #define TAG "DEBUG"
-#define DEBUG_LINE_MAX 128
-#define DEBUG_QUEUE_LEN 4
+#define DEBUG_LINE_MAX 128   /* longest command accepted, in characters */
+#define DEBUG_QUEUE_LEN 4    /* how many commands can wait to be run */
 
+/* One command waiting to be run. */
 typedef struct {
     char line[DEBUG_LINE_MAX];
 } debug_line_t;
 
 /* ---------- helpers ---------- */
 
+/* Sends one line of text back to the debug app (works like printf). */
 static void reply(ibus_ctx_t *ic, const char *fmt, ...)
 {
     char buf[256];
@@ -51,6 +62,7 @@ static void reply(ibus_ctx_t *ic, const char *fmt, ...)
     spp_server_send(ic->spp, buf);
 }
 
+/* Readable name of a display setting. */
 static const char *ui_mode_name(uint8_t mode)
 {
     switch (mode) {
@@ -62,6 +74,7 @@ static const char *ui_mode_name(uint8_t mode)
     }
 }
 
+/* Readable name of the reason the chip last restarted. */
 static const char *reset_reason_name(esp_reset_reason_t r)
 {
     switch (r) {
@@ -79,7 +92,8 @@ static const char *reset_reason_name(esp_reset_reason_t r)
     }
 }
 
-/* Parses "68 05 18 38 03 00" or "680518380300" into bytes. */
+/* Turns hex text such as "68 05 18 38 03 00" or "680518380300" into bytes.
+ * Returns how many bytes were read, or -1 if the text is not valid hex. */
 static int parse_hex(const char *hex, uint8_t *out, int outMax)
 {
     int n = 0;
@@ -96,16 +110,20 @@ static int parse_hex(const char *hex, uint8_t *out, int outMax)
     return n;
 }
 
+/* Pretends a message arrived from the car. It is handled exactly like a real
+ * one, but nothing is sent on the bus. */
 static void inject(ibus_ctx_t *ic, uint8_t src, uint8_t dst, uint8_t cmd, const uint8_t *data, uint8_t len)
 {
     ibus_inject_packet(ic->ibus, src, dst, cmd, data, len);
 }
 
+/* True if a phone is connected for music. */
 static bool a2dp_connected(ibus_ctx_t *ic)
 {
     return a2dp_sink_get_state(ic->a2dp) >= ORANGEBUS_A2DP_CONNECTED;
 }
 
+/* True if a phone is connected for calls. */
 static bool hfp_connected(ibus_ctx_t *ic)
 {
     return hfp_client_get_state(ic->hfp) != ORANGEBUS_HFP_IDLE;
@@ -115,6 +133,8 @@ static bool hfp_connected(ibus_ctx_t *ic)
 
 static void cmd_help(ibus_ctx_t *ic, const char *arg);
 
+/* SYS? - uptime, free memory, last restart reason, time since the last car
+ * message and the ESP-IDF version. */
 static void cmd_sys(ibus_ctx_t *ic, const char *arg)
 {
     uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
@@ -129,6 +149,7 @@ static void cmd_sys(ibus_ctx_t *ic, const char *arg)
           esp_get_idf_version());
 }
 
+/* STATUS? - one-line summary of the phone, audio, ignition and display. */
 static void cmd_status(ibus_ctx_t *ic, const char *arg)
 {
     reply(ic, "STATUS:A2DP=%s,HFP=%s,VOL=%u,MUTE=%d,EQ=%s,CDC=%s,IGN=%s,TEL=%d,CALL=%d,UI=%s,AUDIO_DROPS=%lu,RATE=%lu",
@@ -146,6 +167,7 @@ static void cmd_status(ibus_ctx_t *ic, const char *arg)
           (unsigned long)audio_output_get_rate(ic->audio));
 }
 
+/* META? - title, artist and album of the current track. */
 static void cmd_meta(ibus_ctx_t *ic, const char *arg)
 {
     orangebus_metadata_t meta;
@@ -153,17 +175,22 @@ static void cmd_meta(ibus_ctx_t *ic, const char *arg)
     reply(ic, "META:%.60s|%.60s|%.60s", meta.title, meta.artist, meta.album);
 }
 
+/* REBOOT - restarts the board. */
 static void cmd_reboot(ibus_ctx_t *ic, const char *arg)
 {
     reply(ic, "OK:REBOOT");
     ESP_LOGW(TAG, "Reboot requested over SPP");
-    vTaskDelay(pdMS_TO_TICKS(300));     /* let the reply leave */
+    vTaskDelay(pdMS_TO_TICKS(300));     /* give the reply time to reach the phone */
     esp_restart();
 }
 
-/* RX health: separates "nothing reaches GPIO16" (BYTES=0, RX_PIN=1) from
- * "bytes arrive garbled" (PARITY/FRAMING/BAD_CRC rising) and "line stuck low"
- * (RX_PIN=0, BREAKS rising). ECHOES=0 while we transmit = RXD not connected. */
+/* IBUS:STATS? - counters for everything received from the car, to find
+ * wiring faults:
+ * - nothing arrives at the receive pin (GPIO16): BYTES=0 and RX_PIN=1;
+ * - bytes arrive but are damaged: PARITY, FRAMING or BAD_CRC keep rising;
+ * - the line is stuck low: RX_PIN=0 and BREAKS keep rising;
+ * - ECHOES stays 0 while we are sending: the receive wire is not connected
+ *   (we should always hear our own messages). */
 static void cmd_ibus_stats(ibus_ctx_t *ic, const char *arg)
 {
     ibus_rx_stats_t st;
@@ -183,22 +210,26 @@ static void cmd_ibus_stats(ibus_ctx_t *ic, const char *arg)
           (unsigned long)((now - ibus_get_last_rx_ms(ic->ibus)) / 1000));
 }
 
-/* ---------- I-BUS: real frames on the bus ---------- */
+/* ---------- I-BUS: real messages sent to the car ---------- */
 
+/* REGISTER_CD - tells the radio again that a CD changer is present. */
 static void cmd_register_cd(ibus_ctx_t *ic, const char *arg)
 {
     cdc_announce(ic->cdc);
     reply(ic, "OK:REGISTER_CD");
 }
 
+/* IGN_REQUEST - asks the instrument cluster for the ignition state. */
 static void cmd_ign_request(ibus_ctx_t *ic, const char *arg)
 {
     ibus_send_ike_ignition_request(ic->ibus);
     reply(ic, "OK:IGN_REQUEST");
 }
 
-/* ---------- I-BUS: simulated frames (dispatcher only) ---------- */
+/* ---------- I-BUS: pretend messages (handled here, never sent) ---------- */
 
+/* INJECT:<SRC LEN DST CMD DATA..> - pretends any message arrived. Written in
+ * hex, without the checksum byte at the end. */
 static void cmd_inject(ibus_ctx_t *ic, const char *arg)
 {
     uint8_t buf[ORANGEBUS_IBUS_MAX_PKT];
@@ -211,6 +242,7 @@ static void cmd_inject(ibus_ctx_t *ic, const char *arg)
     reply(ic, "OK:INJECTED");
 }
 
+/* IGN:ON|ACC|OFF - pretends the ignition changed. */
 static void cmd_ign(ibus_ctx_t *ic, const char *arg)
 {
     uint8_t state;
@@ -222,6 +254,7 @@ static void cmd_ign(ibus_ctx_t *ic, const char *arg)
     reply(ic, "OK:IGN:%s", arg);
 }
 
+/* CDC:... - pretends the radio sent a command to the CD changer. */
 static void cmd_cdc(ibus_ctx_t *ic, const char *arg)
 {
     if (strcmp(arg, "PING") == 0) {
@@ -241,6 +274,8 @@ static void cmd_cdc(ibus_ctx_t *ic, const char *arg)
     reply(ic, "OK:CDC:%s", arg);
 }
 
+/* MFL:... - pretends a steering-wheel button was pressed. RT_HOLD sends the
+ * press, hold and release messages of a long press. */
 static void cmd_mfl(ibus_ctx_t *ic, const char *arg)
 {
     const uint8_t press = ORANGEBUS_IBUS_MFL_BTN_VOICE_PRESS;
@@ -254,7 +289,7 @@ static void cmd_mfl(ibus_ctx_t *ic, const char *arg)
         }
         inject(ic, ORANGEBUS_IBUS_DEV_MFL, ORANGEBUS_IBUS_DEV_TEL, ORANGEBUS_IBUS_MFL_CMD_BTN_PRESS, &release, 1);
     } else if (strcmp(arg, "VOL_UP") == 0 || strcmp(arg, "VOL_DOWN") == 0) {
-        uint8_t vol = (arg[4] == 'U') ? 0x11 : 0x10;      /* one step, bit0 = up */
+        uint8_t vol = (arg[4] == 'U') ? 0x11 : 0x10;      /* one step; lowest bit set = up */
         inject(ic, ORANGEBUS_IBUS_DEV_MFL, ORANGEBUS_IBUS_DEV_RAD, ORANGEBUS_IBUS_MFL_CMD_VOL_PRESS, &vol, 1);
     } else {
         reply(ic, "ERR:ARG (RT|RT_HOLD|VOL_UP|VOL_DOWN)");
@@ -263,6 +298,8 @@ static void cmd_mfl(ibus_ctx_t *ic, const char *arg)
     reply(ic, "OK:MFL:%s", arg);
 }
 
+/* RAD:VOL_UP|VOL_DOWN - pretends the radio's volume knob was turned while in
+ * phone mode. */
 static void cmd_rad(ibus_ctx_t *ic, const char *arg)
 {
     uint8_t vol;
@@ -273,6 +310,7 @@ static void cmd_rad(ibus_ctx_t *ic, const char *arg)
     reply(ic, "OK:RAD:%s VOL=%u", arg, audio_output_get_volume(ic->audio));
 }
 
+/* KEY:LOCK|UNLOCK - pretends a remote key button was pressed. */
 static void cmd_key(ibus_ctx_t *ic, const char *arg)
 {
     uint8_t action;
@@ -283,8 +321,10 @@ static void cmd_key(ibus_ctx_t *ic, const char *arg)
     reply(ic, "OK:KEY:%s", arg);
 }
 
-/* ---------- comfort ---------- */
+/* ---------- comfort features ---------- */
 
+/* COMFORT? - which body and light module versions were found, and the comfort
+ * settings. COMFORT:BLINK - flashes the turn signals once as a test. */
 static void cmd_comfort(ibus_ctx_t *ic, const char *arg)
 {
     static const char *const gmNames[] = { "UNKNOWN", "ZKE3_GM1", "ZKE3_GM5", "ZKE5" };
@@ -306,8 +346,10 @@ static void cmd_comfort(ibus_ctx_t *ic, const char *arg)
     }
 }
 
-/* ---------- UI ---------- */
+/* ---------- display ---------- */
 
+/* UI:TEXT:<text> shows any text, UI:CLEAR empties the display, UI:REFRESH
+ * shows the current track again. */
 static void cmd_ui(ibus_ctx_t *ic, const char *arg)
 {
     if (strncmp(arg, "TEXT:", 5) == 0) {
@@ -338,6 +380,7 @@ static void cmd_ui(ibus_ctx_t *ic, const char *arg)
 
 /* ---------- Bluetooth: phone control ---------- */
 
+/* BT:... - music remote control buttons sent to the phone. */
 static void cmd_bt(ibus_ctx_t *ic, const char *arg)
 {
     uint8_t pt;
@@ -352,6 +395,7 @@ static void cmd_bt(ibus_ctx_t *ic, const char *arg)
     reply(ic, "OK:BT:%s", arg);
 }
 
+/* HFP:... - call controls sent to the phone. */
 static void cmd_hfp(ibus_ctx_t *ic, const char *arg)
 {
     if (!hfp_connected(ic)) { reply(ic, "ERR:HFP_NOT_CONNECTED"); return; }
@@ -363,6 +407,7 @@ static void cmd_hfp(ibus_ctx_t *ic, const char *arg)
     reply(ic, "OK:HFP:%s", arg);
 }
 
+/* VOL:UP|DOWN|0-100 - changes our own output volume. */
 static void cmd_vol(ibus_ctx_t *ic, const char *arg)
 {
     if (strcmp(arg, "UP") == 0) {
@@ -381,14 +426,17 @@ static void cmd_vol(ibus_ctx_t *ic, const char *arg)
     reply(ic, "OK:VOL=%u", audio_output_get_volume(ic->audio));
 }
 
+/* MUTE - switches mute on or off. */
 static void cmd_mute(ibus_ctx_t *ic, const char *arg)
 {
     audio_output_toggle_mute(ic->audio);
     reply(ic, "OK:MUTE=%d", audio_output_is_muted(ic->audio));
 }
 
-/* ---------- power / config ---------- */
+/* ---------- power and settings ---------- */
 
+/* POWER? shows the power state. POWER:OFF switches the board off now (it
+ * stays on while powered from USB). */
 static void cmd_power(ibus_ctx_t *ic, const char *arg)
 {
     if (strcmp(arg, "?") == 0) {
@@ -403,6 +451,8 @@ static void cmd_power(ibus_ctx_t *ic, const char *arg)
     }
 }
 
+/* CONFIG? lists every setting. CONFIG:<name>:<value> changes one setting
+ * (value 0-255) and saves it. */
 static void cmd_config(ibus_ctx_t *ic, const char *arg)
 {
     if (strcmp(arg, "?") == 0) {
@@ -411,7 +461,7 @@ static void cmd_config(ibus_ctx_t *ic, const char *arg)
         reply(ic, "CONFIG:%s", list);
         return;
     }
-    /* ":<key>:<value>" */
+    /* What is left of the command looks like ":<name>:<value>". */
     const char *keyStart = arg + 1;
     const char *sep = strrchr(keyStart, ':');
     char key[16];
@@ -430,15 +480,17 @@ static void cmd_config(ibus_ctx_t *ic, const char *arg)
     reply(ic, "OK:CONFIG:%s=%u", key, ibus_config_get(ic->config, key));
 }
 
-/* ---------- dispatch ---------- */
+/* ---------- finding the right command ---------- */
 
+/* One command: its name and the function that runs it. */
 typedef struct {
-    const char *name;       /* exact match, or prefix when it ends with ':' */
+    const char *name;       /* a name ending in ':' is followed by an argument; others must match exactly */
     void (*fn)(ibus_ctx_t *ic, const char *arg);
 } debug_cmd_t;
 
-/* Prefix entries without a trailing ':' (COMFORT, POWER, CONFIG) also take
- * the '?' query form, so their handler receives "?" or ":<sub>". */
+/* List of all commands. COMFORT, POWER and CONFIG have no ':' at the end
+ * because they can be written either as a question ("POWER?") or with an
+ * argument ("POWER:OFF"); their function gets "?" or ":<argument>". */
 static const debug_cmd_t s_cmds[] = {
     { "HELP",        cmd_help },
     { "SYS?",        cmd_sys },
@@ -480,6 +532,7 @@ static const char *const s_help[] = {
     "Also: LOG:ON|OFF LOG:LEVEL:[tag:]E|W|I LOG?  IBUS:SEND/TEL/CDC  EQ...",
 };
 
+/* HELP - sends the command list above. */
 static void cmd_help(ibus_ctx_t *ic, const char *arg)
 {
     for (size_t i = 0; i < sizeof(s_help) / sizeof(s_help[0]); i++) {
@@ -487,6 +540,7 @@ static void cmd_help(ibus_ctx_t *ic, const char *arg)
     }
 }
 
+/* Finds the command that matches the line and runs it. */
 static void run_line(ibus_ctx_t *ic, const char *line)
 {
     for (size_t i = 0; i < sizeof(s_cmds) / sizeof(s_cmds[0]); i++) {
@@ -503,7 +557,9 @@ static void run_line(ibus_ctx_t *ic, const char *line)
     reply(ic, "ERR:UNKNOWN_DEBUG (try DEBUG:HELP)");
 }
 
-/* SPP task: copy and queue, never block. */
+/* Called by the Bluetooth debug link for every command it receives. Only
+ * copies the command into the waiting list; it never waits, so Bluetooth is
+ * never held up. */
 static void submit(void *ctx, const char *cmd)
 {
     ibus_ctx_t *ic = (ibus_ctx_t *)ctx;
@@ -533,6 +589,7 @@ void app_debug_poll(ibus_ctx_t *ic)
 {
     if (!ic->debugQueue) return;
     debug_line_t item;
+    /* Run everything that is waiting, without waiting for more. */
     while (xQueueReceive(ic->debugQueue, &item, 0) == pdTRUE) {
         run_line(ic, item.line);
     }

@@ -1,5 +1,7 @@
-/* Scrolling display text (CD53 / MIR): window sequence, hold times, refresh
- * of short text, the leading-space workaround and repeat-after-overwrite. */
+/* Tests for scrolling text on the small displays (CD53 / MIR): which part
+ * of the text shows when and for how long, repeating short text, the fix
+ * for text that starts with a space, and showing our text again after the
+ * radio wrote over it. */
 #include "test_support.h"
 #include "unity_fixture.h"
 
@@ -101,7 +103,8 @@ TEST(ui_scroll, same_text_keeps_position)
     ui_scroll_poll(&s, 0, out);
     ui_scroll_poll(&s, UI_SCROLL_START_HOLD_MS, out);
     TEST_ASSERT_EQUAL_STRING("BCDEFGHIJKL", out);
-    /* AVRCP repeats the same metadata: the scroll must not restart. */
+    /* The phone sends the same track info again: the scrolling must not
+     * start over. */
     TEST_ASSERT_TRUE(!ui_scroll_set_text(&s, "ABCDEFGHIJKLMNO"));
     TEST_ASSERT_TRUE(ui_scroll_poll(&s, UI_SCROLL_START_HOLD_MS + UI_SCROLL_STEP_MS, out));
     TEST_ASSERT_EQUAL_STRING("CDEFGHIJKLM", out);

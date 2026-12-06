@@ -1,3 +1,12 @@
+/*
+ * Bluetooth debug link (SPP): the connection itself.
+ *
+ * Accepts a connection from the phone debug app, collects the text it sends
+ * into lines and hands each line to spp_commands.c, and sends replies and
+ * log lines back. Receiving and sending each run in their own background
+ * task, so a slow phone never holds up the rest of the device.
+ */
+
 #include "spp_server.h"
 #include "spp_private.h"
 #include <stdlib.h>
@@ -9,12 +18,13 @@
 #include "freertos/semphr.h"
 
 #define TAG "SPP"
-#define SPP_SERVER_NAME "BMW_OrangeBus_SPP"
+#define SPP_SERVER_NAME "BMW_OrangeBus_SPP"   /* the name phones see for this service */
 
-/* TODO: Globalna instancja singleton - wymagana przez model callbackow ESP-IDF */
+/* The one debug link. A global because Bluetooth calls us without passing
+ * any pointer of ours. */
 static spp_server_t *s_instance = NULL;
 
-/* Queues text for the connected client; spp_tx_task does the actual write. */
+/* Puts text into the send buffer; spp_tx_task sends it. */
 static esp_err_t spp_tx_push(spp_server_t *spp, const char *msg, TickType_t wait)
 {
     if (!spp || !msg || !spp->txBuf) return ESP_ERR_INVALID_ARG;
@@ -25,6 +35,7 @@ static esp_err_t spp_tx_push(spp_server_t *spp, const char *msg, TickType_t wait
     return (xRingbufferSend(spp->txBuf, msg, len, wait) == pdTRUE) ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
+/* Queues a reply; logs a warning if it did not fit. */
 void spp_send_response(spp_server_t *spp, const char *msg)
 {
     if (spp_tx_push(spp, msg, pdMS_TO_TICKS(SPP_REPLY_WAIT_MS)) == ESP_ERR_TIMEOUT) {
@@ -32,10 +43,10 @@ void spp_send_response(spp_server_t *spp, const char *msg)
     }
 }
 
-/* The only place that calls esp_spp_write(): one chunk at a time, each waiting
- * for its WRITE_EVT (or the CONG_EVT that ends a congestion) before the next.
- * esp_spp_write() copies the data, so the ring item is returned right away.
- * Chunks queued while no client is connected are discarded. */
+/* Background task that sends the buffered text - the only place that
+ * actually sends. It sends one piece at a time and waits for Bluetooth to
+ * confirm it (or to say the busy link is free again) before the next.
+ * Text queued while no app is connected is thrown away. */
 static void spp_tx_task(void *arg)
 {
     spp_server_t *spp = (spp_server_t *)arg;
@@ -45,7 +56,7 @@ static void spp_tx_task(void *arg)
         if (!data) continue;
         uint32_t handle = spp->handle;
         if (spp->connected && handle != 0) {
-            xSemaphoreTake(spp->txDone, 0);     /* drop a stale completion */
+            xSemaphoreTake(spp->txDone, 0);     /* clear an old confirmation left over from before */
             if (esp_spp_write(handle, (int)len, data) == ESP_OK
                 && xSemaphoreTake(spp->txDone, pdMS_TO_TICKS(SPP_TX_CONFIRM_MS)) != pdTRUE) {
                 ESP_LOGW(TAG, "SPP write not confirmed in %d ms", SPP_TX_CONFIRM_MS);
@@ -56,12 +67,10 @@ static void spp_tx_task(void *arg)
     }
 }
 
-/* Zadanie przetwarzajace przychodzace komendy - budzone semaforem z callbacku
- * SPP zamiast sztywnego pollingu co 10 ms (CODE_REVIEW 3.3), z dostepem do
- * bufora serializowanym przez bufMutex (CODE_REVIEW 1.6). */
-/* Takes the first complete line (CR and/or LF terminated) out of cmd_buf.
- * Runs under bufMutex. A full buffer without any line end can never complete,
- * so it is discarded instead of blocking every later command. */
+/* Takes the first complete line (ending in CR and/or LF) out of the
+ * received text. The caller must hold bufMutex. If the buffer is full and
+ * still has no line end, that line can never finish, so it is thrown away
+ * instead of blocking every later command. */
 static bool spp_take_line(spp_server_t *spp, char *line, size_t lineSize)
 {
     int end = -1;
@@ -90,6 +99,8 @@ static bool spp_take_line(spp_server_t *spp, char *line, size_t lineSize)
     return true;
 }
 
+/* Background task that handles received commands. It sleeps until new data
+ * arrives (or 100 ms pass), then handles every complete line. */
 static void spp_cmd_task(void *arg)
 {
     spp_server_t *spp = (spp_server_t *)arg;
@@ -100,9 +111,10 @@ static void spp_cmd_task(void *arg)
         } else {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
-        /* The mutex only guards the copy: commands run without it, so the
-         * BTC data callback (which never waits for it) does not drop the next
-         * lines while an I-BUS send or NVS write is in progress. */
+        /* The lock is held only while a line is taken out, not while the
+         * command runs. Bluetooth never waits for the lock (it drops data
+         * instead), so holding it during a slow command - an I-BUS message
+         * or a flash write - would lose the next lines. */
         while (1) {
             if (spp->bufMutex) xSemaphoreTake(spp->bufMutex, portMAX_DELAY);
             bool got = spp_take_line(spp, line, sizeof(line));
@@ -113,7 +125,8 @@ static void spp_cmd_task(void *arg)
     }
 }
 
-/* Callback zdarzen SPP (init, start, connect, disconnect, data) */
+/* Called by Bluetooth for debug link events: started, app connected or
+ * disconnected, data sent or received, link busy or free. */
 static void spp_callback(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
 {
     spp_server_t *spp = s_instance;
@@ -140,14 +153,16 @@ static void spp_callback(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
     case ESP_SPP_CLOSE_EVT:
         spp->connected = false;
         spp->handle = 0;
-        /* The next client (often the EQ app) must not get a log stream. */
+        /* Switch the log copy off, so the next app to connect (often the
+         * equalizer app) is not flooded with log lines. */
         spp->logMirror = false;
         if (spp->txDone) xSemaphoreGive(spp->txDone);
         ESP_LOGI(TAG, "SPP client disconnected");
         break;
 
     case ESP_SPP_WRITE_EVT:
-        /* A congested write is followed by CONG_EVT(cong=false) instead. */
+        /* If the link was busy, the "free again" event below signals
+         * instead. */
         if (!param->write.cong || param->write.status != ESP_SPP_SUCCESS) {
             xSemaphoreGive(spp->txDone);
         }
@@ -159,8 +174,9 @@ static void spp_callback(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
 
     case ESP_SPP_DATA_IND_EVT:
         if (param->data_ind.len > 0) {
-            /* BTC thread: never block; drop on contention (task holds the
-             * mutex only for a short parse/memmove). */
+            /* We are in Bluetooth's own task and must never wait here. If
+             * the command task holds the lock (only ever for a moment), the
+             * data is dropped. */
             bool taken = spp->bufMutex
                 ? (xSemaphoreTake(spp->bufMutex, 0) == pdTRUE)
                 : true;
@@ -184,6 +200,8 @@ static void spp_callback(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
     }
 }
 
+/* Creates the debug link with everything its commands need. Returns NULL if
+ * there is not enough memory. */
 spp_server_t *spp_server_create(eq_processor_t *eq, ibus_t *ibus, cdc_t *cdc, tel_t *tel, ibus_config_t *config, comfort_t *comfort, avrcp_controller_t *avrcp, volatile bool *uiModeChanged)
 {
     spp_server_t *spp = calloc(1, sizeof(spp_server_t));
@@ -235,6 +253,7 @@ void spp_server_set_debug_handler(spp_server_t *spp, spp_debug_handler_t handler
     spp->debugHandler = handler;
 }
 
+/* Registers with Bluetooth and starts the receive and send tasks. */
 esp_err_t spp_server_init(spp_server_t *spp)
 {
     if (!spp) return ESP_ERR_INVALID_ARG;
@@ -254,9 +273,11 @@ esp_err_t spp_server_init(spp_server_t *spp)
         return ret;
     }
 
-    /* Below ibus_task so bulk SPP parsing never delays radio polls. */
+    /* Lower priority than the car loop, so handling many commands never
+     * makes us answer the radio late. */
     xTaskCreate(spp_cmd_task, "spp_cmd", 4096, spp, 4, NULL);
-    /* Lowest of the three: mirrored logs must never compete with I-BUS work. */
+    /* Lowest priority of the three: sending log lines must never compete
+     * with car work. */
     if (xTaskCreate(spp_tx_task, "spp_tx", 3072, spp, 3, &spp->txTask) != pdPASS) {
         ESP_LOGE(TAG, "spp_tx task create failed");
         return ESP_ERR_NO_MEM;
@@ -266,11 +287,13 @@ esp_err_t spp_server_init(spp_server_t *spp)
     return ESP_OK;
 }
 
+/* True while the debug app is connected. */
 bool spp_server_is_connected(const spp_server_t *spp)
 {
     return spp ? spp->connected : false;
 }
 
+/* Queues text for the debug app. */
 esp_err_t spp_server_send(spp_server_t *spp, const char *msg)
 {
     return spp_tx_push(spp, msg, pdMS_TO_TICKS(SPP_REPLY_WAIT_MS));

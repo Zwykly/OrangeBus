@@ -1,3 +1,12 @@
+/*
+ * Bus logger: writes a readable line to the log for I-BUS messages, to help
+ * find problems with the CD changer emulation.
+ *
+ * The meaning of the telephone status bits are indirectly taken from BlueBus by Ted Salmon
+ * (https://github.com/tedsalmon/BlueBus), firmware/application/lib/ibus.h.
+ * Copyright 2018 Ted Salmon, BlueBus License - see THIRD_PARTY_NOTICES.md.
+ */
+
 #include "ibus_private.h"
 #include "ibus_protocol.h"
 #include "ibus_config.h"
@@ -5,27 +14,33 @@
 #include <string.h>
 #include "esp_log.h"
 
-/* CD changer bus sniffer ("ibus_sniff" config key: 0 = off, 1 = CDC and
- * audio-routing frames, 2 = every frame on the bus).
+/* Controlled by the "ibus_sniff" setting: 0 = off, 1 = only messages about
+ * the CD changer and audio, 2 = every message on the bus.
  *
- * Logs only the frames that matter when debugging the CDC emulator, decoded,
- * one line each, with the raw frame at the end:
+ * Each message gets one line: a readable description first, then the raw
+ * bytes:
  *
  *   I (48211) CDC_BUS: RX  RAD->CDC  CDC_REQ PLAY | 68 05 18 38 03 00 4E
  *   I (48230) CDC_BUS: TX  CDC->RAD  CDC_STATUS status=PLAYING func=PLAYING ... | 18 0E 68 39 ...
  *
- * Direction: RX = received from another module, TX = sent by us, TX* = our
- * one automatic resend after a missing echo, INJ = DEBUG:* simulated frame.
- * Selected frames:
- *   - anything from or to the CDC address (ping, pong/announce, requests, status)
- *   - the radio's own announce / pong (radio reset -> the CDC must re-announce)
- *   - IKE ignition request / status (the emulator only runs with ignition on)
- *   - text the radio writes to the IKE/MID/GT ("CD 7-01", "NO DISC", "NO MAGAZINE")
- * The format is meant to be parsed by the phone app: see the SPP document. */
+ * The first word says where the message came from: RX = received from
+ * another module, TX = sent by us, TX* = sent by us a second time because it
+ * did not come back the first time, INJ = made up by a DEBUG test command.
+ * With setting 1 these messages are logged:
+ *   - anything to or from the CD changer (presence checks, commands, status)
+ *   - the radio saying "I am here" (after the radio restarts, the CD changer
+ *     must announce itself again)
+ *   - ignition state questions and answers (the CD changer only works with
+ *     the ignition on)
+ *   - text the radio writes on its displays ("CD 7-01", "NO DISC",
+ *     "NO MAGAZINE")
+ * The phone debug app reads this format, so keep it stable (see the SPP
+ * document). */
 
 #define TAG "CDC_BUS"
-#define SNIFF_HEX_MAX 24        /* longer frames end with ".." */
+#define SNIFF_HEX_MAX 24        /* only this many bytes are shown; longer messages end with ".." */
 
+/* True if the message matters for the CD changer or audio (setting 1). */
 static bool cdc_relevant(const uint8_t *f, uint8_t len)
 {
     uint8_t src = f[ORANGEBUS_IBUS_PKT_SRC];
@@ -35,7 +50,7 @@ static bool cdc_relevant(const uint8_t *f, uint8_t len)
     if (src == ORANGEBUS_IBUS_DEV_RAD && cmd == ORANGEBUS_IBUS_CMD_MOD_STATUS_RESP) return true;
     if (src == ORANGEBUS_IBUS_DEV_IKE && cmd == ORANGEBUS_IBUS_CMD_IKE_IGN_RESP) return true;
     if (dst == ORANGEBUS_IBUS_DEV_IKE && cmd == ORANGEBUS_IBUS_CMD_IKE_IGN_REQ) return true;
-    /* Audio routing: what can mute the radio or change what it plays. */
+    /* Messages that can mute the radio or change what it plays. */
     if (src == ORANGEBUS_IBUS_DEV_TEL && (cmd == ORANGEBUS_IBUS_TEL_CMD_STATUS
                                           || cmd == ORANGEBUS_IBUS_TEL_CMD_LED_STATUS)) return true;
     if (cmd == ORANGEBUS_IBUS_CMD_VOL_CTRL) return true;
@@ -46,6 +61,7 @@ static bool cdc_relevant(const uint8_t *f, uint8_t len)
     return false;
 }
 
+/* Name of a CD changer status value, or NULL if unknown. */
 static const char *cdc_status_name(uint8_t status)
 {
     switch (status) {
@@ -60,6 +76,7 @@ static const char *cdc_status_name(uint8_t status)
     }
 }
 
+/* Name of a CD changer "function" value, or NULL if unknown. */
 static const char *cdc_function_name(uint8_t function)
 {
     switch (function & (uint8_t)~ORANGEBUS_IBUS_CDC_FUNC_FLAG) {
@@ -72,7 +89,7 @@ static const char *cdc_function_name(uint8_t function)
     }
 }
 
-/* Radio -> CDC command (38 xx yy). */
+/* Describes a command from the radio to the CD changer (38 xx yy). */
 static void describe_cdc_request(char *out, size_t size, const uint8_t *d, uint8_t n)
 {
     if (n < 1) { snprintf(out, size, "CDC_REQ (empty)"); return; }
@@ -100,7 +117,8 @@ static void describe_cdc_request(char *out, size_t size, const uint8_t *d, uint8
     }
 }
 
-/* CDC -> radio status (39 status func err discs 00 disc track ...). */
+/* Describes a CD changer status reply to the radio
+ * (39 status function errors discs 00 disc track ...). */
 static void describe_cdc_status(char *out, size_t size, const uint8_t *d, uint8_t n)
 {
     if (n < 2) { snprintf(out, size, "CDC_STATUS (short)"); return; }
@@ -117,6 +135,7 @@ static void describe_cdc_status(char *out, size_t size, const uint8_t *d, uint8_
     }
 }
 
+/* Describes an ignition state message. */
 static void describe_ignition(char *out, size_t size, const uint8_t *d, uint8_t n)
 {
     if (n < 1) { snprintf(out, size, "IGN_STATUS (empty)"); return; }
@@ -127,8 +146,9 @@ static void describe_ignition(char *out, size_t size, const uint8_t *d, uint8_t 
     snprintf(out, size, "IGN_STATUS %s", name);
 }
 
-/* Radio display text (23 layout flags text...): what the radio shows in CD
- * mode tells whether it sees the changer. */
+/* Describes text the radio writes on a display (23 layout options text...).
+ * What the radio shows in CD mode tells us whether it can see the
+ * changer. */
 static void describe_radio_text(char *out, size_t size, const uint8_t *d, uint8_t n)
 {
     char text[40];
@@ -140,9 +160,10 @@ static void describe_radio_text(char *out, size_t size, const uint8_t *d, uint8_
     snprintf(out, size, "RADIO_TEXT layout=%02X \"%s\"", n >= 1 ? d[0] : 0, text);
 }
 
-/* TEL status bits (BlueBus ibus.h): 0x01 handsfree, 0x04 establishing call,
- * 0x10 phone on, 0x20 call active. Handsfree/active make the radio mute its
- * own source and take over the volume knob for the phone. */
+/* Describes a phone status message. The bits:
+ * 0x01 hands-free, 0x04 call being set up, 0x10 phone on, 0x20 call active.
+ * With hands-free or call active, the radio mutes its own sound and uses its
+ * volume knob for the phone instead. */
 static void describe_tel_status(char *out, size_t size, const uint8_t *d, uint8_t n)
 {
     if (n < 1) { snprintf(out, size, "TEL_STATUS (empty)"); return; }
@@ -153,12 +174,13 @@ static void describe_tel_status(char *out, size_t size, const uint8_t *d, uint8_
              (s & 0x21) ? " (radio muted for phone)" : "");
 }
 
+/* Writes a readable description of any message. */
 static void describe(char *out, size_t size, const uint8_t *f, uint8_t len)
 {
     uint8_t src = f[ORANGEBUS_IBUS_PKT_SRC];
     uint8_t cmd = f[ORANGEBUS_IBUS_PKT_CMD];
     const uint8_t *d = &f[ORANGEBUS_IBUS_PKT_DB1];
-    uint8_t n = len - 5;    /* SRC LEN DST CMD ... CRC */
+    uint8_t n = len - 5;    /* number of data bytes: all except source, length, destination, command and checksum */
 
     switch (cmd) {
     case ORANGEBUS_IBUS_CMD_MOD_STATUS_REQ:
@@ -213,6 +235,7 @@ static void describe(char *out, size_t size, const uint8_t *f, uint8_t len)
     }
 }
 
+/* Logs one message if the setting asks for it (or always, with force). */
 void ibus_sniff(ibus_t *ibus, const char *dir, const uint8_t *frame, uint8_t len, bool force)
 {
     if (!ibus || !frame || len < 5) return;
